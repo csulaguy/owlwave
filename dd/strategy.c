@@ -88,7 +88,11 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
 {
     MWDD_XFER __far *x = (MWDD_XFER __far *)rp->parm;
     if( rp->category != MWDD_CAT ) { rp->header.status |= RPDONE; return; }
-    if( x ) mw_base = x->base;          /* every call carries the I/O base */
+    /* the port-protocol calls carry the I/O base in parm; the DMA calls use a
+       different parm layout (MWDD_DMAXFER) and must not be read as MWDD_XFER */
+    if( x && rp->function != MWDD_DMAINFO
+          && rp->function != MWDD_DMAWRITE && rp->function != MWDD_DMAREAD )
+        mw_base = x->base;
     switch( rp->function ) {
     case MWDD_PROBE: {
         MWDD_PROBEINFO __far *pi = (MWDD_PROBEINFO __far *)rp->data;
@@ -110,6 +114,14 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
     case MWDD_DMAINFO: {
         MWDD_DMAINFO_T __far *di = (MWDD_DMAINFO_T __far *)rp->data;
         di->phys = dma_phys; di->size = dma_size; di->rc = (USHORT)dma_rc;
+        break; }
+    case MWDD_DMAWRITE: {
+        MWDD_DMAXFER __far *dx = (MWDD_DMAXFER __far *)rp->parm;
+        dma_write( dx->off, (UCHAR __far *)rp->data, dx->len );
+        break; }
+    case MWDD_DMAREAD: {
+        MWDD_DMAXFER __far *dx = (MWDD_DMAXFER __far *)rp->parm;
+        dma_read( dx->off, (UCHAR __far *)rp->data, dx->len );
         break; }
     case MWDD_RESET: hw_reset_halted(); break;
     case MWDD_START: hw_start(); break;

@@ -64,6 +64,36 @@ before loop · `+0xB/+0xC` loop PFT addr · `+0xD` loop entries · `+0xE` comman
 stop) · `+0xF` DMA-buffer word addr `| 0x8000`. Kick GLOBAL+0xA after writing VCBs.
 Start voices ≥ 3 ms apart or the frame's DMA overruns (ERRIDENT 0x0100; read errors at D-store `0x158`).
 
+## SYN22K boot recipe (reverse-engineered)
+
+The synth image's boot is our existing PCM boot (`owlboot.c:boot_steps`) **through codec
+power-up** (identical: reset → load image → start OS → INIX0430 board init → silent vGPC →
+CDDAC frame manager → MEIO/AIC1 codec up), then instead of the silent ring + bare CDDAC000:
+
+1. **Output ring = `RES.SBUF`** (not the host-fed PCM ring). SYN22K synthesizes into SBUF; a vGPC
+   points CDDAC000 at it, so the chain is **SYN22K → SBUF → vGPC → CDDAC000 → codec**.
+   The pokes (decoded against `syn.sym`, where `RES.SBUF`=0x1700, `RES.VGPC`=0x1622,
+   `SYN22K.GLOBAL`=0x1558) were, in the RE scratch:
+   - `VGPC+4 (DPTR) := SBUF` , `VGPC+6 (size) := 0x100` , `GLOBAL+0x20 := SBUF`
+   Use the **syni.sym** addresses for our build; the method is what matters.
+2. **Link SYN22K** onto the CDDAC frame manager, same pattern as any FM task:
+   ```
+   dwr(TASK.SYN22K.tcb + 0x0e, TASK.SYN22K.actv);
+   dwr(TASK.SYN22K.tcb + 0x0c, drd(fmcd + 0x18));   /* old head */
+   dwr(fmcd + 0x18, TASK.SYN22K.dds);               /* link at head */
+   ```
+   then link **CDDAC000** too (it reads SBUF). Check `health()` (DONERT advancing, ERRIDENT 0).
+3. **ISA DMA cascade** so the DSP can bus-master: on the 2nd 8237 —
+   `outb(0x07,0xd4); outb(0xc3,0xd6); outb(0x03,0xd4)` (mask ch7 / ch3=cascade / unmask).
+   Do this with ch7 **masked first**, before linking (the scratch's "SAFE ORDER").
+4. **Host side** (`syneng.h:syn_init`): link the VCBs (`RES.VCB0`, 0x28 words each, next-ptr chain),
+   set the CPU budget `dwr(TASK.SYN22K.tcb, 0xAF + 0x174*nv)`, and `dwr(SYN22K.GLOBAL, RES.VCB0)`.
+
+Reference command that did this on Linux:
+`mwplay 0x4e30 syni.img syni.sym --hold --meio 0000,00ff --task SYN22K --poke <VGPC+4>=<SBUF> ...`
+(`mwplay.c --task NAME` links an arbitrary FM task; `--poke` sets D-store words; `--hold` leaves it
+running with no host streaming — the synth feeds itself from the DMA buffer.)
+
 ## Driver vs. user split
 
 Mirror Linux: the heavy, floaty, file-I/O logic stays in **user space**; the driver only does what

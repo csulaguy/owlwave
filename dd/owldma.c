@@ -56,3 +56,27 @@ int dma_init( void )
     dma_rc = OWLD_OK;
     return dma_rc;
 }
+
+#define DMA_CHUNK 0x8000U    /* <= 64 KB so one PhysToVirt segment covers it */
+
+/* Map a <=32KB window of the buffer with PhysToVirt and copy.  No other DevHlp
+   may be called while the mapped pointer is live, so the copy loop stands alone. */
+USHORT dma_write( ULONG off, UCHAR __far *src, USHORT len )
+{
+    PVOID virt; USHORT i; UCHAR __far *d;
+    if( !dma_phys || len > DMA_CHUNK || off + (ULONG)len > dma_size ) return 0;
+    if( DevPhysToVirt( dma_phys + off, len, &virt ) ) return 0;
+    d = (UCHAR __far *)virt;
+    for( i = 0; i < len; i++ ) d[i] = src[i];
+    return len;
+}
+
+USHORT dma_read( ULONG off, UCHAR __far *dst, USHORT len )
+{
+    PVOID virt; USHORT i; UCHAR __far *s;
+    if( !dma_phys || len > DMA_CHUNK || off + (ULONG)len > dma_size ) return 0;
+    if( DevPhysToVirt( dma_phys + off, len, &virt ) ) return 0;
+    s = (UCHAR __far *)virt;
+    for( i = 0; i < len; i++ ) dst[i] = s[i];
+    return len;
+}

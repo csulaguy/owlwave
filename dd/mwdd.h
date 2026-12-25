@@ -31,6 +31,8 @@
 #define MWDD_STATUS  0x09   /* data <- MWDD_STATUSINFO: DSP bring-up result */
 #define MWDD_VOLUME  0x0a   /* parm -> MWDD_XFER.count = volume 0..100% */
 #define MWDD_DMAINFO 0x0b   /* data <- MWDD_DMAINFO_T: synth DMA buffer phys+size */
+#define MWDD_DMAWRITE 0x0c  /* parm -> MWDD_DMAXFER, data -> len bytes into the buffer */
+#define MWDD_DMAREAD  0x0d  /* parm -> MWDD_DMAXFER, data <- len bytes from the buffer */
 
 #pragma pack(__push,1);
 typedef struct { USHORT ctrl; USHORT chipid; USHORT base; } MWDD_PROBEINFO;
@@ -39,6 +41,8 @@ typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
 typedef struct { USHORT ctrl; USHORT bootrc; USHORT up; USHORT words; USHORT base; USHORT boots; } MWDD_STATUSINFO;
 /* synth DMA buffer: phys + size for the caller to build PFT/VCBs; rc = OWLD_* */
 typedef struct { ULONG phys; ULONG size; USHORT rc; } MWDD_DMAINFO_T;
+/* DMA buffer transfer: byte offset + length (data buffer carries the bytes) */
+typedef struct { ULONG off; USHORT len; } MWDD_DMAXFER;
 
 /* generic OS/2 IOCtl request packet (not in the DDK sample's devreqp.h) */
 typedef struct {

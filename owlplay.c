@@ -168,6 +168,25 @@ int main( int argc, char **argv )
                         di.phys, di.size, di.rc, di.rc < 3 ? drc[di.rc] : "?" );
             else
                 fprintf( stderr, "MWDD_DMAINFO ioctl failed\n" );
+            /* write/read round-trip at the start and near the end of the buffer */
+            if( di.rc == 0 ) {
+#pragma pack(1)
+                struct { unsigned long off; unsigned short len; } dxf;
+#pragma pack()
+                static unsigned char wb[256], rb[256];
+                unsigned long offs[2]; int k, bad = 0; unsigned j;
+                offs[0] = 0; offs[1] = di.size - 256;
+                for( j = 0; j < 256; j++ ) wb[j] = (unsigned char)( j ^ 0xA5 );
+                for( k = 0; k < 2; k++ ) {
+                    dxf.off = offs[k]; dxf.len = 256;
+                    DosDevIOCtl( wb, &dxf, 0x0c /*DMAWRITE*/, 0x90, h );
+                    memset( rb, 0, sizeof rb );
+                    DosDevIOCtl( rb, &dxf, 0x0d /*DMAREAD*/, 0x90, h );
+                    if( memcmp( wb, rb, 256 ) ) bad++;
+                    printf( "  round-trip @ off=%lu: %s\n", offs[k], memcmp(wb,rb,256) ? "MISMATCH" : "ok" );
+                }
+                printf( "DMA buffer read/write: %s\n", bad ? "FAILED" : "verified" );
+            }
             DosClose( h );
             return 0;
         }

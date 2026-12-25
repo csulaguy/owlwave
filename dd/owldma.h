@@ -18,4 +18,9 @@ extern int   dma_rc;       /* OWLD_* result of dma_init() */
 
 int dma_init( void );      /* INIT context only: AllocPhys + verify < 16 MB */
 
+/* copy to/from the DMA buffer at byte offset `off` (<= 32 KB per call; the
+   caller chunks larger transfers).  Returns bytes moved, 0 on error. */
+USHORT dma_write( ULONG off, UCHAR __far *src, USHORT len );
+USHORT dma_read ( ULONG off, UCHAR __far *dst, USHORT len );
+
 #endif
