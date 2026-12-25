@@ -76,6 +76,42 @@ static void vlog( const char *tag, ULONG a, ULONG b )
     DosClose( h );
 }
 
+/* append "tag <string>\n" (up to ~40 chars of s) to the log */
+static void vlogs( const char *tag, const char *s )
+{
+    HFILE  h;
+    ULONG  act, dummy;
+    char   line[64];
+    ULONG  i = 0;
+    const char *t = tag;
+
+    if( !s ) s = "(null)";
+    while( *t && i < 16 ) line[i++] = *t++;
+    line[i++] = ' ';
+    while( *s && i < 60 ) line[i++] = *s++;
+    line[i++] = '\r'; line[i++] = '\n';
+    if( DosOpen( (PSZ)"C:\\OWLWAVE\\OWLVSD.LOG", &h, &act, 0L, FILE_NORMAL,
+                 OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+                 OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, 0L ) )
+        return;
+    DosSetFilePtr( h, 0L, FILE_END, &dummy );
+    DosWrite( h, line, i, &act );
+    DosClose( h );
+}
+
+/* 1 if needle occurs in hay */
+static int strhas( const char *hay, const char *needle )
+{
+    const char *a, *b;
+    if( !hay ) return 0;
+    for( ; *hay; hay++ ) {
+        a = hay; b = needle;
+        while( *b && *a == *b ) { a++; b++; }
+        if( !*b ) return 1;
+    }
+    return 0;
+}
+
 /* ---- OWLMW$ access ---- */
 static ULONG dev_open( OWLINST *in )
 {
@@ -120,14 +156,28 @@ static ULONG do_open( ULONG ulFlags, PVOID pReq )
         return VSDERR_INSUFFICIENT_MEMORY;
     owl_memset( in, 0, sizeof(OWLINST) );
     in->rate = 44100; in->bits = 16; in->chan = 2; in->volume = 100;
-    in->devtype = p->ulCategory;   /* MCI_DEVTYPE_*: 7 wave, 8 seq, 9 ampmix */
 
-    /* default PCM format from the audio-open block if present */
+    /* ulCategory comes through 0, so classify by the MCD install name
+       (MwaveAmpMixer01 / MwaveWaveAudio01 / MwaveSequencer01). */
+    vlogs( "INAME", p->szInstallName );
+    vlogs( "PDD",   p->szPDDName );
+    if(      strhas( p->szInstallName, "Mix" ) ) in->devtype = VSD_DEVTYPE_AMPMIX;
+    else if( strhas( p->szInstallName, "Seq" ) ) in->devtype = VSD_DEVTYPE_SEQUENCER;
+    else                                          in->devtype = VSD_DEVTYPE_WAVEAUDIO;
+
+    /* default PCM format + parm-string cross-check from the audio-open block */
     if( p->pDevInfo ) {
         PVSD_AUDIOOPEN_PARMS a = (PVSD_AUDIOOPEN_PARMS)p->pDevInfo;
         if( a->ulSamplingRate )  in->rate = a->ulSamplingRate;
         if( a->ulBitsPerSample ) in->bits = a->ulBitsPerSample;
         if( a->ulChannels )      in->chan = a->ulChannels;
+        if( a->pParmString ) {
+            vlogs( "PARM", a->pParmString );
+            if( strhas( a->pParmString, "TREBLE" ) ||
+                strhas( a->pParmString, "GAIN" ) )
+                in->devtype = VSD_DEVTYPE_AMPMIX;
+        }
+        a->ulDataSubType = 0;    /* required: valid PCM subtype (0 = default) */
     }
     p->hvsd = (HVSD)in;            /* hand the instance back as the handle */
     vlog( "OPEN", (ULONG)in, in->devtype );
@@ -271,6 +321,18 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
     case VSD_GETDEVCAPS:
         return do_getdevcaps( in, ulFlags, pRequest );
 
+    case VSD_RESOURCE: {              /* MMPM resource mgr: we fill units+class */
+        PVSD_RESOURCE_PARMS r = (PVSD_RESOURCE_PARMS)pRequest;
+        if( r ) {
+            vlog( "RESIN", r->ulDevType, r->ulDataType );
+            vlog( "RESIN2", r->ulResUnits, r->ulClass );
+            r->ulResUnits = 1;       /* one active instance per open */
+            r->ulClass    = 1;       /* resource class (INI RESOURCECLASSES) */
+        }
+        vlog( "RESOURCE", 0, 0 );
+        return VSDERR_SUCCESS;
+    }
+
     case VSD_RESTORE:                 /* acquire hardware: open OWLMW$ */
         if( !in ) return VSDERR_INVALID_HVSD;
         in->active = 1;
@@ -314,9 +376,6 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
         DosFreeMem( (PVOID)in );
         return VSDERR_SUCCESS;
 
-    case VSD_RESOURCE:
-        vlog( "RESOURCE", ulFlags, 0 );
-        return VSDERR_SUCCESS;
     case VSD_QUERYPRODINFO:
         vlog( "PRODINFO", ulFlags, 0 );
         return VSDERR_SUCCESS;

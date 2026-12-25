@@ -40,24 +40,14 @@ int main( int argc, char **argv )
     printf( "PM: hab=%lx hmq=%lx (0 hmq => no PM queue in this session)\n",
             (ULONG)hab, (ULONG)hmq );
 
-    /* Non-Mwave MCI devices (never touch our VSD): if these ALSO give
-       MCIERR_INI_FILE, MDM is broken system-wide, not because of us. */
-    puts( "--- probe: open cdaudio (IBM, non-Mwave) ---" );
-    if( !mci( "open cdaudio alias c shareable wait" ) ) mci( "close c wait" );
+    /* clean play test (no probe churn): open the file, play it, close.
+       Pass "-probe" as arg 1 to run the device-open probes instead. */
+    if( argc > 1 && argv[1][0] == '-' ) {
+        if( !mci( "open ampmix alias m shareable wait" ) ) mci( "close m wait" );
+        if( !mci( "open waveaudio alias w1 shareable wait" ) ) mci( "close w1 wait" );
+        return 0;
+    }
 
-    puts( "--- probe: open digitalvideo (IBM, non-Mwave) ---" );
-    if( !mci( "open digitalvideo alias dv shareable wait" ) ) mci( "close dv wait" );
-
-    puts( "--- probe: open amp-mixer by type ---" );
-    if( !mci( "open ampmix alias m shareable wait" ) ) mci( "close m wait" );
-
-    puts( "--- probe: open waveaudio by type (no file) ---" );
-    if( !mci( "open waveaudio alias w1 shareable wait" ) ) mci( "close w1 wait" );
-
-    puts( "--- probe: open waveaudio by device name ---" );
-    if( !mci( "open MwaveWaveAudio01 alias w3 shareable wait" ) ) mci( "close w3 wait" );
-
-    puts( "--- play: open file as waveaudio, play ---" );
     sprintf( cmd, "open \"%s\" alias w type waveaudio shareable wait", f );
     if( !mci( cmd ) ) {
         mci( "play w wait" );

@@ -147,6 +147,16 @@ typedef struct {
     BOOL  bSupports[OWLVSD_DC_MAX_DEVCAP];
 } VSD_GETDEVCAPS_PARMS, *PVSD_GETDEVCAPS_PARMS;
 
+/* ---- VSD_RESOURCE parameter block (VSD fills ulResUnits + ulClass) ---- */
+typedef struct {
+    ULONG ulLength;
+    CHAR  szPDDName[OWLVSD_MAX_DEVICE_NAME];
+    ULONG ulDevType;            /* IN  */
+    ULONG ulDataType;           /* IN  (caller fills) */
+    ULONG ulResUnits;           /* OUT units this consumes */
+    ULONG ulClass;              /* OUT resource class */
+} VSD_RESOURCE_PARMS, *PVSD_RESOURCE_PARMS;
+
 /* ---- VSD_SETVOLUME parameter block ---- */
 typedef struct {
     ULONG ulLength;
