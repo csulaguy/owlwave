@@ -1,0 +1,277 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (C) 2026 Paul Khoury */
+/* owlvsd.c - OwlWave MMPM/2 audio VSD.  A ring-3 DLL exporting VSDEntry @1;
+ * the amp-mixer MCD / Sync-Stream Manager drive it to route OS/2 multimedia
+ * (system sounds, the media player, MCI apps, video) to our OWLMW$ driver.
+ *
+ * Talks to OWLMW$ exactly as owlplay does: DosOpen "OWLMW$", DosWrite 44.1 kHz
+ * 16-bit stereo PCM, DosDevIOCtl cat 0x90 func 0x0a for volume.  Uses only Dos*
+ * APIs + local helpers (no stdio/heap), so it stays light as a system DLL; the
+ * Watcom DLL runtime supplies _DLL_InitTerm.  See docs/MMPM.md for the plan.
+ *
+ * STATUS: milestone 1 - loads, dispatches every VSDEntry command, opens/closes
+ * OWLMW$, sets volume, and streams DDCMD_WRITE buffers.  The SSM buffer-
+ * completion report (SpiSendMsg) is stubbed and logged - wired in milestone 3
+ * with hardware to test against. */
+
+#define INCL_DOSFILEMGR
+#define INCL_DOSDEVICES
+#define INCL_DOSDEVIOCTL
+#define INCL_DOSMEMMGR
+#define INCL_DOSMODULEMGR
+#include <os2.h>
+#include "owlvsd.h"
+
+/* ---- OWLMW$ ioctl contract (see dd/mwdd.h) ---- */
+#define MWDD_CAT      0x90
+#define MWDD_STATUS   0x09
+#define MWDD_VOLUME   0x0a
+typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
+
+/* ---- per-open instance ---- */
+typedef struct {
+    HFILE   hdev;          /* OWLMW$ handle, 0 if closed */
+    ULONG   opened;
+    ULONG   active;        /* between RESTORE and SAVE */
+    HSTREAM hStream;       /* registered stream, 0 if none */
+    PVOID   pSHD;          /* SSM report entry (ring-0) - unused at ring 3 */
+    ULONG   rate, bits, chan;
+    ULONG   volume;        /* 0..100 */
+    ULONG   streamTime;    /* ms played, for DDCMD_STATUS */
+} OWLINST;
+
+/* ---- tiny CRT-free helpers ---- */
+static void owl_memset( void *p, int v, ULONG n )
+{
+    UCHAR *b = (UCHAR *)p;
+    while( n-- ) *b++ = (UCHAR)v;
+}
+
+/* append "tag hhhhhhhh hhhhhhhh\n" to C:\OWLWAVE\OWLVSD.LOG (best-effort) */
+static void vlog( const char *tag, ULONG a, ULONG b )
+{
+    static const char hexd[] = "0123456789abcdef";
+    HFILE  h;
+    ULONG  act, dummy;
+    char   line[80];
+    ULONG  i = 0, j;
+    const char *t = tag;
+
+    while( *t && i < 24 ) line[i++] = *t++;
+    line[i++] = ' ';
+    for( j = 0; j < 8; j++ ) line[i++] = hexd[ (a >> ((7-j)*4)) & 0xf ];
+    line[i++] = ' ';
+    for( j = 0; j < 8; j++ ) line[i++] = hexd[ (b >> ((7-j)*4)) & 0xf ];
+    line[i++] = '\r'; line[i++] = '\n';
+
+    if( DosOpen( (PSZ)"C:\\OWLWAVE\\OWLVSD.LOG", &h, &act, 0L, FILE_NORMAL,
+                 OPEN_ACTION_OPEN_IF_EXISTS | OPEN_ACTION_CREATE_IF_NEW,
+                 OPEN_ACCESS_WRITEONLY | OPEN_SHARE_DENYNONE, 0L ) )
+        return;
+    DosSetFilePtr( h, 0L, FILE_END, &dummy );
+    DosWrite( h, line, i, &act );
+    DosClose( h );
+}
+
+/* ---- OWLMW$ access ---- */
+static ULONG dev_open( OWLINST *in )
+{
+    ULONG action;
+    if( in->opened ) return VSDERR_SUCCESS;
+    if( DosOpen( (PSZ)"OWLMW$", &in->hdev, &action, 0L, FILE_NORMAL,
+                 OPEN_ACTION_OPEN_IF_EXISTS,
+                 OPEN_ACCESS_READWRITE | OPEN_SHARE_DENYNONE, 0L ) )
+        return VSDERR_NO_DEVICE_DRIVER;
+    in->opened = 1;
+    return VSDERR_SUCCESS;
+}
+
+static void dev_close( OWLINST *in )
+{
+    if( in->opened ) { DosClose( in->hdev ); in->opened = 0; in->hdev = 0; }
+}
+
+static void dev_volume( OWLINST *in, ULONG pct )
+{
+    MWDD_XFER x;
+    ULONG plen = sizeof x, dlen = 0;
+    if( !in->opened ) return;
+    if( pct > 100 ) pct = 100;
+    x.base = 0; x.addr = 0; x.count = (USHORT)pct;
+    DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_VOLUME, &x, sizeof x, &plen,
+                 0L, 0L, &dlen );
+    in->volume = pct;
+}
+
+/* ---- VSDEntry sub-handlers ---- */
+
+static ULONG do_open( ULONG ulFlags, PVOID pReq )
+{
+    PVSD_OPEN_PARMS p = (PVSD_OPEN_PARMS)pReq;
+    OWLINST *in;
+    (void)ulFlags;
+    if( !p ) return VSDERR_MISSING_PARAMETER;
+
+    if( DosAllocMem( (PPVOID)&in, sizeof(OWLINST),
+                     PAG_READ | PAG_WRITE | PAG_COMMIT ) )
+        return VSDERR_INSUFFICIENT_MEMORY;
+    owl_memset( in, 0, sizeof(OWLINST) );
+    in->rate = 44100; in->bits = 16; in->chan = 2; in->volume = 100;
+
+    /* default PCM format from the audio-open block if present */
+    if( p->pDevInfo ) {
+        PVSD_AUDIOOPEN_PARMS a = (PVSD_AUDIOOPEN_PARMS)p->pDevInfo;
+        if( a->ulSamplingRate )  in->rate = a->ulSamplingRate;
+        if( a->ulBitsPerSample ) in->bits = a->ulBitsPerSample;
+        if( a->ulChannels )      in->chan = a->ulChannels;
+    }
+    p->hvsd = (HVSD)in;            /* hand the instance back as the handle */
+    vlog( "OPEN", (ULONG)in, in->rate );
+    return VSDERR_SUCCESS;
+}
+
+static ULONG do_getdevcaps( PVOID pReq )
+{
+    PVSD_GETDEVCAPS_PARMS p = (PVSD_GETDEVCAPS_PARMS)pReq;
+    if( !p ) return VSDERR_MISSING_PARAMETER;
+    /* report: we can stream and we have a volume control. Start all-false, then
+       the MCD's DC_* indices we support get set true in milestone 3 once the
+       exact index map is confirmed against the amp-mixer MCD. */
+    owl_memset( p->bSupports, 0, sizeof(p->bSupports) );
+    p->ulMax_Caps = OWLVSD_DC_MAX_DEVCAP;
+    p->ulNum_Caps = OWLVSD_DC_MAX_DEVCAP;
+    vlog( "GETDEVCAPS", 0, 0 );
+    return VSDERR_SUCCESS;
+}
+
+static ULONG do_set( OWLINST *in, ULONG ulFlags, PVOID pReq )
+{
+    if( ulFlags == VSD_SETVOLUME ) {
+        PVSD_VOLUME_PARMS v = (PVSD_VOLUME_PARMS)pReq;
+        if( !v ) return VSDERR_MISSING_PARAMETER;
+        dev_volume( in, v->ulVolume );
+        vlog( "SETVOLUME", v->ulVolume, v->fMute );
+        return VSDERR_SUCCESS;
+    }
+    if( ulFlags == VSD_SETDATATYPE ) {
+        PVSD_AUDIODATATYPE_PARMS d = (PVSD_AUDIODATATYPE_PARMS)pReq;
+        if( !d ) return VSDERR_MISSING_PARAMETER;
+        if( d->ulSamplingRate )  in->rate = d->ulSamplingRate;
+        if( d->ulBitsPerSample ) in->bits = d->ulBitsPerSample;
+        if( d->ulChannels )      in->chan = d->ulChannels;
+        vlog( "SETDATATYPE", in->rate, (in->bits<<8)|in->chan );
+        return VSDERR_SUCCESS;
+    }
+    vlog( "SET?", ulFlags, 0 );
+    return VSDERR_SUCCESS;            /* tolerate the sub-ops we don't model yet */
+}
+
+/* DDCMD data path (VSD_DDCMD). pReq's first ULONG is the DDCMD_* code. */
+static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
+{
+    PDDCMDCOMMON c = (PDDCMDCOMMON)pReq;
+    if( !c ) return VSDERR_MISSING_PARAMETER;
+
+    switch( c->ulFunction ) {
+    case DDCMD_REG_STREAM: {
+        PDDCMDREGISTER r = (PDDCMDREGISTER)pReq;
+        in->hStream = r->hStream;
+        in->pSHD    = r->pSHDEntryPoint;
+        r->ulAddressType = ADDRESS_TYPE_VIRTUAL;   /* give us ring-3 pointers */
+        in->streamTime = 0;
+        vlog( "DDCMD_REG", r->hStream, r->ulStreamOperation );
+        return VSDERR_SUCCESS;
+    }
+    case DDCMD_SETUP:
+        vlog( "DDCMD_SETUP", c->hStream, 0 );
+        return VSDERR_SUCCESS;
+    case DDCMD_WRITE: {
+        PDDCMDREADWRITE w = (PDDCMDREADWRITE)pReq;
+        ULONG got = 0;
+        if( in->opened && w->pBuffer && w->ulBufferSize )
+            DosWrite( in->hdev, w->pBuffer, w->ulBufferSize, &got );
+        /* advance stream clock: bytes / (rate*chan*bits/8) in ms */
+        if( in->rate && in->chan && in->bits )
+            in->streamTime += ( got * 1000 )
+                              / ( in->rate * in->chan * ( in->bits / 8 ) );
+        /* TODO (milestone 3): report SHD_WRITE_COMPLETE for w->pBuffer to the
+           SSM via SpiSendMsg(SHC_REPORT_INT, MSG_REPORTINT). Until then the
+           stream handler will not recycle buffers - needs the box to test. */
+        vlog( "DDCMD_WRITE", w->ulBufferSize, got );
+        return VSDERR_SUCCESS;
+    }
+    case DDCMD_CONTROL: {
+        PDDCMDCONTROL k = (PDDCMDCONTROL)pReq;
+        vlog( "DDCMD_CTL", k->ulCmd, 0 );
+        return VSDERR_SUCCESS;
+    }
+    case DDCMD_STATUS: {
+        PDDCMDSTATUS s = (PDDCMDSTATUS)pReq;
+        if( s->pStatus && s->ulStatusSize >= sizeof(STATUS_PARM) )
+            ((PSTATUS_PARM)s->pStatus)->ulTime = in->streamTime;
+        return VSDERR_SUCCESS;
+    }
+    case DDCMD_DEREG_STREAM:
+        in->hStream = 0; in->pSHD = 0;
+        vlog( "DDCMD_DEREG", 0, 0 );
+        return VSDERR_SUCCESS;
+    default:
+        vlog( "DDCMD_?", c->ulFunction, 0 );
+        return VSDERR_UNSUPPORTED_COMMAND;
+    }
+}
+
+/* ============================ the one export ============================ */
+ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest )
+{
+    OWLINST *in = (OWLINST *)hvsd;
+
+    switch( ulFunc ) {
+    case VSD_OPEN:
+        return do_open( ulFlags, pRequest );
+
+    case VSD_GETDEVCAPS:
+        return do_getdevcaps( pRequest );
+
+    case VSD_RESTORE:                 /* acquire hardware: open OWLMW$ */
+        if( !in ) return VSDERR_INVALID_HVSD;
+        in->active = 1;
+        vlog( "RESTORE", (ULONG)in, 0 );
+        return dev_open( in );
+
+    case VSD_SAVE:                     /* release hardware */
+        if( !in ) return VSDERR_INVALID_HVSD;
+        in->active = 0;
+        dev_close( in );
+        vlog( "SAVE", (ULONG)in, 0 );
+        return VSDERR_SUCCESS;
+
+    case VSD_SET:
+        if( !in ) return VSDERR_INVALID_HVSD;
+        return do_set( in, ulFlags, pRequest );
+
+    case VSD_QUERY:
+        if( !in ) return VSDERR_INVALID_HVSD;
+        vlog( "QUERY", ulFlags, 0 );
+        return VSDERR_SUCCESS;
+
+    case VSD_DDCMD:
+        if( !in ) return VSDERR_INVALID_HVSD;
+        return do_ddcmd( in, pRequest );
+
+    case VSD_CLOSE:
+        if( !in ) return VSDERR_INVALID_HVSD;
+        dev_close( in );
+        vlog( "CLOSE", (ULONG)in, 0 );
+        DosFreeMem( (PVOID)in );
+        return VSDERR_SUCCESS;
+
+    case VSD_RESOURCE:
+    case VSD_QUERYPRODINFO:
+        return VSDERR_SUCCESS;
+
+    default:
+        vlog( "VSD_?", ulFunc, ulFlags );
+        return VSDERR_UNSUPPORTED_COMMAND;
+    }
+}
