@@ -24,4 +24,9 @@ wlink op q system os2 name out/mwplayd.exe op stack=16384 op map=out/mwplayd.map
 wcc $CF -fo=out/owlplay.obj owlplay.c
 wlink op q system os2 name out/owlplay.exe op stack=16384 op map=out/owlplay.map \
   file out/owlplay.obj
+
+# owlsyn: boot the SYN22K wavetable synth via OWLMW$ (driver-backed, no IOPL)
+wcc $CF -fo=out/owlsyn.obj owlsyn.c
+wlink op q system os2 name out/owlsyn.exe op stack=16384 op map=out/owlsyn.map \
+  file out/owlsyn.obj
 ls -l out/*.exe

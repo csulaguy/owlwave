@@ -11,6 +11,7 @@ preserved.
 |---|---|---|
 | Mwave DSP memory image (`OWLMW.IMG`), produced by this project's linker from IBM's DSP modules: it consists of IBM's code and data, placed and relocated | `deploy/OWLMW.IMG` | Copyright © International Business Machines Corporation |
 | The same IBM DSP code emitted as a C array for optional single-file embedding | `dd/owlfw.c` | Copyright © International Business Machines Corporation |
+| Mwave DSP memory image for the wavetable synth (`SYNI.IMG`) and its symbol table (`SYNI.SYM`), likewise linked by this project from IBM's DSP modules (INIX0430, MWBI0401, MEIO0430, INT2244S, SYN22K): IBM's code and data, placed and relocated | `dsp/syni.img`, `dsp/syni.sym` | Copyright © International Business Machines Corporation |
 | The install floppy image, which carries `OWLMW.IMG` (IBM DSP code) alongside this project's own driver | `deploy/owlwave.img` | the IBM portions: Copyright © International Business Machines Corporation |
 | libmad — fixed-point MPEG audio decoder, used by the OwlAmp player; GPL-2.0, carries its own copyright headers | `owlamp/libmad/` | Copyright © Underbit Technologies, Inc. |
 
