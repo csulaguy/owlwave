@@ -100,6 +100,8 @@ static void vlogs( const char *tag, const char *s )
     DosClose( h );
 }
 
+#define DATATYPE_WAVEFORM  0x0001L   /* os2medef.h: WAVEFORM (PCM) stream data type */
+
 /* Map a PCM format to its MMPM WAVE_FORMAT_* subtype (os2medef.h): the SSM
    stream protocol key is {DATATYPE_WAVEFORM, this}. A 0 subtype makes the key
    invalid ("Invalid Stream Protocol Key", 71047) so no stream is created.
@@ -253,6 +255,22 @@ static ULONG do_getdevcaps( OWLINST *in, ULONG ulFlags, PVOID pReq )
     return VSDERR_SUCCESS;
 }
 
+/* Fill the output fields of a datatype block from the instance's current PCM
+   format. Used by both VSD_SETDATATYPE and VSD_QUERYDATATYPE; the MCD reads
+   these back to build the SSM stream protocol key (SPCBKEY). */
+static void fill_datatype( OWLINST *in, PVSD_AUDIODATATYPE_PARMS d )
+{
+    ULONG frame = ( in->bits / 8 ) * in->chan;
+    if( !frame ) frame = 4;                     /* 16-bit stereo fallback */
+    d->ulSamplingRate       = in->rate;
+    d->ulBitsPerSample      = in->bits;
+    d->ulChannels           = in->chan;
+    d->ulBlockAlignment     = frame;
+    d->ulAverageBytesPerSec = in->rate * frame;
+    d->ulDataType           = DATATYPE_WAVEFORM;
+    d->ulDataSubType        = wave_subtype( in->rate, in->bits, in->chan );
+}
+
 static ULONG do_set( OWLINST *in, ULONG ulFlags, PVOID pReq )
 {
     if( ulFlags == VSD_SETVOLUME ) {
@@ -268,7 +286,10 @@ static ULONG do_set( OWLINST *in, ULONG ulFlags, PVOID pReq )
         if( d->ulSamplingRate )  in->rate = d->ulSamplingRate;
         if( d->ulBitsPerSample ) in->bits = d->ulBitsPerSample;
         if( d->ulChannels )      in->chan = d->ulChannels;
-        vlog( "SETDATATYPE", in->rate, (in->bits<<8)|in->chan );
+        fill_datatype( in, d );   /* MUST write subtype/block/avgbytes back: the
+                                     MCD builds the stream protocol key from these,
+                                     and a 0 subtype -> ERROR_INVALID_SPCBKEY. */
+        vlog( "SETDATATYPE", in->rate, d->ulDataSubType );
         return VSDERR_SUCCESS;
     }
     vlog( "SET?", ulFlags, 0 );
@@ -402,6 +423,12 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
 
     case VSD_QUERY:
         if( !in ) return VSDERR_INVALID_HVSD;
+        if( ulFlags == VSD_SETDATATYPE ) {   /* VSD_QUERYDATATYPE: same sub-code */
+            PVSD_AUDIODATATYPE_PARMS d = (PVSD_AUDIODATATYPE_PARMS)pRequest;
+            if( d ) fill_datatype( in, d );
+            vlog( "QUERYDATATYPE", in->rate, d ? d->ulDataSubType : 0 );
+            return VSDERR_SUCCESS;
+        }
         vlog( "QUERY", ulFlags, 0 );
         return VSDERR_SUCCESS;
 
