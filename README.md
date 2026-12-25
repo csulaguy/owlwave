@@ -34,7 +34,8 @@ Winamp 2.x classic skins.
 **Works on real hardware** — ThinkPad 755CX under OS/2 Warp. Clean PCM playback (tones and
 real recorded speech), working volume, clean stop + instant restart, boots unattended.
 APM suspend/resume reload is in progress (dead-DSP detection works; the codec re-init on reload
-is being finished). MIDI and the MMPM/2 VSD are next.
+is being finished). MIDI files play on the DSP's wavetable synth with [`owlmidi`](owlmidi/README.md)
+(IBM's instrument samples are not included). The MMPM/2 VSD is next.
 
 ## Build
 
@@ -69,6 +70,7 @@ A ready-to-use install floppy is in [`deploy/owlwave.img`](deploy/owlwave.img).
 |---|---|
 | `dd/` | the driver: `header.c` (device header `OWLMW$`), `strategy.c` (dispatch + DSP port protocol), `stratini.c` (init), `owlboot.c` (DSP boot/stop/start), `owlpcm.c` (ring streaming), `build.sh` |
 | `owlplay.c`, `build.sh` | a thin user-mode WAV player that streams to `OWLMW$` |
+| [`owlmidi/`](owlmidi/README.md) | **owlmidi**, the included MIDI player: tracker-style text-mode screen and mixer; works on a 755CX |
 | `mwplay.c`, `mwio.*` | the earlier user-mode PIO player (IOPL ports, no driver) — how the DSP protocol was proven |
 | `deploy/` | ready-built `OWLMWDD.SYS`, `OWLPLAY.EXE`, the DSP image, and an install floppy |
 | `owlamp/` | OwlAmp work-in-progress (libmad) |
