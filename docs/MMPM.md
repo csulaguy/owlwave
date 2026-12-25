@@ -153,3 +153,106 @@ Headers: Watcom's `/opt/watcom/h/os2/` for the base/PM/MCI layer; the VSD layer
 while we write owlvsd's own interface header.
 Reference DLL: `ibm/os2/aud/f/DLL/MWAVEVSD.DLL` (IBM, LX, exports `VSDEntry @1`).
 Reference MCD: `os2tk45 samples/mm/admct/` (full audio MCD that drives a VSD).
+
+---
+
+# Technical notes: VSD bring-up journey (2026-12-26)
+
+How `owlvsd` went from "MMPM loads us but everything is silent" to a full WAV
+playing and stopping cleanly through `OWLMW$`. Written so the next person (or the
+next card — see "Porting" below) doesn't have to re-derive any of it. Everything
+here was diagnosed from the VSD's own `C:\OWLWAVE\OWLVSD.LOG` trace (every
+`VSDEntry` call logs `ulFunc`/`ulFlags`, every DDCMD logs its sub-op) cross-checked
+against the EDM2 MMPM/2 Device Driver Reference and `shdd.h`.
+
+## The full playback chain (what actually happens on `play`)
+
+```
+MCI app -> MDM -> AUDIOMCD/AMPMXMCD -> owlvsd (VSDEntry) -> SSM -> OWLMW$ -> DSP
+```
+
+1. `open "x.wav" ... shareable` -> rc=0. A *shareable* MCI open is **inactive**
+   until acquired; `play` on it returns 70570 "Instance inactive." This is NOT a
+   PM-focus problem — a foreground app with focus still fails.
+2. `MCI_ACQUIREDEVICE` (message 23, flag `MCI_ACQUIRE_QUEUE` 0x400) -> rc=0.
+   This is what makes the instance active. `owlmcipm.exe` does it explicitly; most
+   apps let MDM do it on the active instance.
+3. VSD sees `VSD_RESTORE` (become active), then `VSD_SET`/SETDATATYPE negotiating
+   44100/16/2, then the `VSD_DDCMD` stream sequence, then `VSD_CLOSE`.
+
+## Wall 1 — `ERROR_INVALID_SPCBKEY` (71047) at play
+
+The MCD builds the SSM stream protocol key (`SPCBKEY {ulDataType, ulDataSubType,
+ulIntKey}`) from the datatype fields the VSD returns. We stored rate/bits/chan but
+left `ulDataSubType` = 0, so the key never matched a registered protocol.
+
+Fix: on **both** `VSD_SETDATATYPE` and `VSD_QUERYDATATYPE` output (an amp-mixer,
+DEVICETYPE 9, must implement both), fill `ulDataSubType` = `WAVE_FORMAT_*` plus
+`ulBlockAlignment` and `ulAverageBytesPerSec`. `wave_subtype(rate,bits,chan)` maps
+to the os2medef.h tiers (e.g. 44.1k/16/2 = `WAVE_FORMAT_4S16` = 0x0c). Setting it
+only at `VSD_OPEN` is not enough — the MCD uses the SETDATATYPE-returned values.
+
+## Wall 2 — stream registers, then stops with no `DDCMD_WRITE`
+
+After Wall 1 the trace reached `DDCMD_REG_STREAM` -> `DDCMD_SETUP` -> `DDCMD_CONTROL
+cmd 2` (= `DDCMD_STOP`) -> `DDCMD_DEREG_STREAM`. No `DDCMD_START`, no data: the
+stream was being torn down before the pump ran.
+
+Cause: `DDCMD_REG_STREAM` (`DDCMDREGISTER`) has PDD **output** fields the stream
+handler needs to build its SPCB buffer pool and pace the pump. We returned them 0:
+- `ulBytesPerUnit` / `mmtimePerUnit` (REQUIRED): the data rate. We now return
+  `rate*frame` bytes per **3000** MMTIME units (MMTIME is 1/3000 s, so 3000 = 1 s).
+  0/0 = undefined geometry -> stream stopped before any WRITE.
+- `ulBufSize` / `ulNumBufs` (optional, but 0/0 can starve the pool): 8192 x 4.
+- `ulAddressType` = `ADDRESS_TYPE_LINEAR` (we're a 32-bit ring-3 consumer; use
+  `w->pProcessLin` for a flat pointer `DosWrite` can take).
+
+With geometry filled, the trace became `REG -> SETUP -> STOP -> WRITE(0x89d0) ->
+START -> DEREG` and `play` returned rc=0. `TEST.WAV` is 35324 bytes; minus the
+44-byte header = 35280 = 0x89d0 = the single WRITE: **the whole file reached the
+DSP in one buffer.** (A longer file simply yields more WRITEs, paced by the
+WRITE-complete report we send back via `SpiSendMsg(SHC_REPORT_INT)`.)
+
+## Wall 3 — audio plays but the DSP loops forever (stuck tone)
+
+PCM played, but the CDDAC ring free-ran and looped the tail endlessly. The stop
+path was issuing `MWDD_RESET` at `dev_close` — yet the DSP never halted.
+
+Cause (subtle, cost us several reboots): `OWLMW$` (dd/strategy.c) overwrites its
+internal `mw_base` with `x.base` on **every non-DMA ioctl**. `dev_close` and
+`dev_volume` sent `x.base = 0`, so `MWDD_RESET` set `mw_base = 0` and
+`hw_reset_halted()` drove port **0x0000** instead of 0x4e30 — the reset (and the
+`RP_CLOSE` `owl_dsp_stop()` that followed, now also running with `mw_base=0`) missed
+the hardware completely. PCM itself was fine because it flows through `RP_WRITE`,
+which never touches `mw_base`.
+
+Fix: pass the real base (`MWDD_IOBASE` 0x4e30, `OWLMWDD.SYS`'s own default for this
+board) in both ioctls. Proper driver-side follow-up: treat `x.base == 0` as "keep
+current" instead of clobbering, so no client can nuke the base.
+
+## Operational lessons (the expensive ones)
+
+- **Warm reboots hang this 755CX when the Mwave DSP has been touched.**
+  `setboot /b` does not reset the DSP and can wedge the box mid-boot. Cold
+  power-cycle only, and it's the only thing that clears a stuck tone.
+- **VSDs must build `-s` (no stack-overflow checks).** A VSD runs on the MDM/SSM
+  thread; the `__CHK` prologue misjudges that stack and faults (SYS3175 in the VSD,
+  or in DOSCALL1 when driven from a bad context). Verify `grep -c __CHK out/*.map`
+  is 0.
+- **A loaded VSD DLL can't be overwritten.** Each iteration ships a new 8-char name
+  (`OWLMWVSD`, `...VS2`..`VS9`, `VSA`, `VSB`, `VSC`) and byte-patches the three
+  `VSDDRIVER=` values in a fetched copy of `C:\MMOS2\MMPM2.INI` (same length, so a
+  raw `put` works where SysIni can't open the locked live INI), then reboots. The
+  name must stay exactly 8 chars for the same-length patch — `OWLMWVS10` (9) would
+  break it, hence the jump to `VSA`.
+- **Don't run the PM MCI tester (`owlmcipm`) detached (via remd).** With no desktop
+  message queue the MCI/acquire calls fault. Launch it from the WPS desktop.
+
+## Porting this VSD to another card
+
+`owlvsd` is the reusable, hardware-agnostic half. Only three functions touch
+hardware — `dev_open` (open the PDD), `DDCMD_WRITE` (feed PCM), `dev_volume` — all
+via `OWLMW$` ioctls. To retarget another Windows-only PCMCIA codec under OS/2:
+keep the entire MMPM/MCD/SSM/DDCMD machinery above verbatim and reimplement just
+those three against the new card's PDD. The waveform/SPCB negotiation, the DDCMD
+geometry, and the acquire/restore dance are card-independent.
