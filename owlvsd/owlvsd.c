@@ -28,6 +28,11 @@
 #define MWDD_RESET    0x04
 #define MWDD_STATUS   0x09
 #define MWDD_VOLUME   0x0a
+/* Mwave I/O base.  OWLMW$ overwrites its internal mw_base with x.base on every
+   non-DMA ioctl, so a 0 here would make it drive port 0x0000 and the reset/
+   volume would miss the hardware entirely (DSP never halts -> stuck tone).
+   0x4e30 is OWLMWDD.SYS's own default for this board (MWBD0400 BUS=1150000). */
+#define MWDD_IOBASE   0x4e30
 typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
 
 /* ---- per-open instance ---- */
@@ -153,7 +158,7 @@ static void dev_close( OWLINST *in )
            the DSP, so this is safe. */
         MWDD_XFER x;
         ULONG plen = sizeof x, dlen = 0;
-        x.base = 0; x.addr = 0; x.count = 0;
+        x.base = MWDD_IOBASE; x.addr = 0; x.count = 0;
         DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_RESET, &x, sizeof x, &plen,
                      0L, 0L, &dlen );
         DosClose( in->hdev );
@@ -167,7 +172,7 @@ static void dev_volume( OWLINST *in, ULONG pct )
     ULONG plen = sizeof x, dlen = 0;
     if( !in->opened ) return;
     if( pct > 100 ) pct = 100;
-    x.base = 0; x.addr = 0; x.count = (USHORT)pct;
+    x.base = MWDD_IOBASE; x.addr = 0; x.count = (USHORT)pct;
     DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_VOLUME, &x, sizeof x, &plen,
                  0L, 0L, &dlen );
     in->volume = pct;
