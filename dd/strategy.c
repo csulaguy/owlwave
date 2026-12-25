@@ -89,10 +89,17 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
     MWDD_XFER __far *x = (MWDD_XFER __far *)rp->parm;
     if( rp->category != MWDD_CAT ) { rp->header.status |= RPDONE; return; }
     /* the port-protocol calls carry the I/O base in parm; the DMA calls use a
-       different parm layout (MWDD_DMAXFER) and must not be read as MWDD_XFER */
+       different parm layout (MWDD_DMAXFER) and must not be read as MWDD_XFER.
+       STATUS/PROBE only REPORT the base, so they may be called with no parm block
+       at all - we must not dereference x for them (a null/garbage parm there GP-
+       faults ring-0 and traps the box).  The x->base test is LAST so it is reached
+       only for the port calls that really carry a valid MWDD_XFER; base==0 then
+       means "keep the current base" rather than driving port 0x0000. */
     if( x && rp->function != MWDD_DMAINFO
           && rp->function != MWDD_DMAWRITE && rp->function != MWDD_DMAREAD
-          && rp->function != MWDD_DMACASCADE )
+          && rp->function != MWDD_DMACASCADE
+          && rp->function != MWDD_STATUS && rp->function != MWDD_PROBE
+          && x->base )
         mw_base = x->base;
     switch( rp->function ) {
     case MWDD_PROBE: {
