@@ -305,12 +305,26 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
     switch( c->ulFunction ) {
     case DDCMD_REG_STREAM: {
         PDDCMDREGISTER r = (PDDCMDREGISTER)pReq;
+        ULONG rate  = in->rate ? in->rate : 44100;
+        ULONG frame = ( in->bits / 8 ) * in->chan;
+        if( !frame ) frame = 4;
         in->hStream = r->hStream;
         in->hid     = r->hid;
         in->pSHD    = r->pSHDEntryPoint;
-        r->ulAddressType = ADDRESS_TYPE_VIRTUAL;   /* give us ring-3 pointers */
+        /* We are a 32-bit ring-3 consumer: ask the SSM for flat linear buffer
+           pointers so DosWrite() to OWLMW$ can use them directly. */
+        r->ulAddressType  = ADDRESS_TYPE_LINEAR;
+        /* REQUIRED outputs - the SSM needs the stream's data geometry to build
+           its SPCB buffer pool and pace the pump.  Leaving these 0 (as we did)
+           gave the stream no geometry, so it was stopped before any WRITE.
+           Express the rate as bytes-per-second over 3000 MMTIME units (=1 s). */
+        r->ulBytesPerUnit = rate * frame;      /* bytes per second          */
+        r->mmtimePerUnit  = 3000L;             /* ... per 1 s (3000 MMTIME)  */
+        /* Buffer pool hints (optional, but 0/0 can starve the pump). */
+        r->ulBufSize      = 8192L;
+        r->ulNumBufs      = 4L;
         in->streamTime = 0;
-        vlog( "DDCMD_REG", r->hStream, r->ulStreamOperation );
+        vlog( "DDCMD_REG", r->ulBytesPerUnit, r->mmtimePerUnit );
         return VSDERR_SUCCESS;
     }
     case DDCMD_SETUP:
@@ -321,7 +335,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
         MSG_REPORTINT   m;
         ULONG off = 0, got, spins = 0;
         ULONG bytes = w->ulBufferSize;
-        UCHAR *p = (UCHAR *)w->pBuffer;
+        UCHAR *p = (UCHAR *)( w->pProcessLin ? w->pProcessLin : w->pBuffer );
 
         /* Drain the whole buffer into the DSP ring. DosWrite returns the bytes
            the ring accepted; a short write means "ring full", so yield and
