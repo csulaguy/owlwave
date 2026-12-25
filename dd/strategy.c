@@ -109,7 +109,7 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         MWDD_STATUSINFO __far *si = (MWDD_STATUSINFO __far *)rp->data;
         si->ctrl = hw_ctrl(); si->bootrc = (USHORT)owl_bootrc;
         si->up = (USHORT)( owl_bootrc == OWLB_OK ); si->words = owl_fw_words;
-        si->base = mw_base; si->boots = owl_boots;
+        si->base = mw_base; si->boots = owl_boots; si->unders = owl_pcm_unders();
         break; }
     case MWDD_VOLUME: owl_pcm_volume( x->count ); break;
     case MWDD_DMAINFO: {

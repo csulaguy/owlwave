@@ -19,6 +19,7 @@
 
 static USHORT g_ring, g_ringsz, g_half, g_vgpc;
 static USHORT g_w;             /* write offset into the ring (bytes, 0..g_half) */
+static USHORT g_unders = 0;    /* diag: times a write found the ring near-empty */
 static int    g_up = 0;        /* DSP booted and ring ready */
 static USHORT z[256];          /* zero block for silence (resident BSS) */
 static USHORT g_vol = 0x7fff;  /* MUTEVGPC Q15 gain; persists across stop/boot */
@@ -67,6 +68,9 @@ void owl_pcm_silence( void )
     g_w = 0;
 }
 
+/* diag: how many times a write found the ring near-empty (underrun) since boot */
+USHORT owl_pcm_unders( void ) { return g_unders; }
+
 /* output is going away (close): stop accepting PCM until the next boot */
 void owl_pcm_shutdown( void )
 {
@@ -104,6 +108,11 @@ USHORT owl_pcm_write( UCHAR __far *buf, USHORT len )
     /* free space from our write ptr up to the read ptr (minus a 4-byte guard),
        modulo the half (a power of two, so mask instead of divide) */
     freeb = ( (long)pos - (long)g_w - 4 + 2L * g_half ) & (long)( g_half - 1 );
+    /* diag: freeb is the gap ahead of our write ptr up to the DAC read ptr, i.e.
+       g_half - (bytes buffered ahead of the DAC).  Near g_half means almost nothing
+       is buffered = the DAC has caught up = an underrun (it is about to, or already
+       did, read past our data and loop). */
+    if( freeb >= (long)( g_half - 512U ) && g_unders != 0xffff ) g_unders++;
     if( freeb > (long)MAXFILL ) freeb = (long)MAXFILL;
 
     while( freeb >= 4 && (USHORT)( consumed + 4 ) <= len ) {

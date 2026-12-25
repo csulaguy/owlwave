@@ -80,6 +80,7 @@ typedef struct {
 
 static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
+static USHORT dev_unders( OWLINST *in );
 
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
@@ -239,6 +240,7 @@ static void dev_close( OWLINST *in )
         if( in->hev )  { DosCloseEventSem( in->hev ); in->hev = 0; }
         if( in->fifo ) { DosFreeMem( in->fifo ); in->fifo = 0; }
 
+        vlog( "UNDERS", dev_unders( in ), 0 );  /* diag: ring-starve count this session */
         DosClose( in->hdev );
         in->opened = 0; in->hdev = 0;
     }
@@ -254,6 +256,20 @@ static void dev_volume( OWLINST *in, ULONG pct )
     DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_VOLUME, &x, sizeof x, &plen,
                  0L, 0L, &dlen );
     in->volume = pct;
+}
+
+/* diag: read OWLMW$'s near-empty (underrun) counter so we can see if the DSP ring is
+   starving at the tail of a stream (the source of the residual tail thrash). */
+typedef struct { USHORT ctrl, bootrc, up, words, base, boots, unders; } MWDD_STAT;
+static USHORT dev_unders( OWLINST *in )
+{
+    MWDD_STAT s;
+    ULONG plen = 0, dlen = sizeof s;
+    if( !in->opened ) return 0;
+    owl_memset( &s, 0, sizeof s );
+    if( DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_STATUS, 0L, 0L, &plen,
+                     &s, sizeof s, &dlen ) ) return 0;
+    return s.unders;
 }
 
 /* ---- VSDEntry sub-handlers ---- */
@@ -589,7 +605,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
         /* End-of-stream: append a silent tail right behind the real data so the ring
            transitions real -> silence seamlessly (no underrun loop/thrash at the
            tail), then flag eos as a backstop flush once the FIFO empties. */
-        if( in->opened && w->fEOS ) { pad_silence( in, 24L * 1024L ); in->eos = 1; }
+        if( in->opened && w->fEOS ) { pad_silence( in, 48L * 1024L ); in->eos = 1; }
         vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )

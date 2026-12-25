@@ -39,7 +39,7 @@
 typedef struct { USHORT ctrl; USHORT chipid; USHORT base; } MWDD_PROBEINFO;
 typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
 /* bootrc = last owl_boot_dsp() OWLB_* code; up = 1 once PCM output is live */
-typedef struct { USHORT ctrl; USHORT bootrc; USHORT up; USHORT words; USHORT base; USHORT boots; } MWDD_STATUSINFO;
+typedef struct { USHORT ctrl; USHORT bootrc; USHORT up; USHORT words; USHORT base; USHORT boots; USHORT unders; } MWDD_STATUSINFO;
 /* synth DMA buffer: phys + size for the caller to build PFT/VCBs; rc = OWLD_* */
 typedef struct { ULONG phys; ULONG size; USHORT rc; } MWDD_DMAINFO_T;
 /* DMA buffer transfer: byte offset + length (data buffer carries the bytes) */
