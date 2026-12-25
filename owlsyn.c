@@ -52,6 +52,12 @@ static void dma_cascade(void)
 {
 	DosDevIOCtl((PVOID)0, (PVOID)0, MWDD_DMACASCADE, MWDD_CAT, mwdd_h);
 }
+#define MWDD_DMAREAD 0x0d
+static void dma_get(unsigned long off, void __far *dst, unsigned short len)
+{
+	struct dmaxfer dx; dx.off = off; dx.len = len;
+	DosDevIOCtl(dst, &dx, MWDD_DMAREAD, MWDD_CAT, mwdd_h);
+}
 
 #define MAXSYM 700
 static char __far *symname[MAXSYM];
@@ -193,7 +199,7 @@ static void link_task(const char *pfx, unsigned long fmcd)
 
 static int boot(const char *img)
 {
-	unsigned long dds, fmcd, aic, vgpc, sbuf, glob, md;
+	unsigned long dds, fmcd, aic, vgpc, sbuf, glob, md, iout, intd;
 	unsigned short d0;
 	unsigned short fb[38];
 	int i;
@@ -211,15 +217,13 @@ static int boot(const char *img)
 	if (wait_for(sym("DONEINIT"), -1, 3000)) { printf("INIX board init timed out (ERRIDENT %04x)\n", drd(sym("ERRIDENT"))); return 1; }
 	if (verbose) printf("board init done\n");
 
-	/* vGPC pointed at the synth output ring SBUF (not a host-fed PCM ring) */
+	/* vGPC base; CDDAC000's input list points at it.  The ring pointers are
+	   poked after codec power-up (below), matching mwplay/syn21.sh order. */
 	vgpc = sym("RES.VGPC"); sbuf = sym("RES.SBUF"); glob = sym("SYN22K.GLOBAL");
-	dzero(sbuf, 0x100);
+	iout = sym("RES.IOUT"); intd = sym("TASK.INT2244.dds");
 	dwr(vgpc + 0, 0);
 	dwr(vgpc + 2, 0x7fff);
-	dwr(vgpc + 4, (unsigned short)sbuf);
-	dwr(vgpc + 6, 0x100);
 	dwr(sym("MWBI0401.FIRSTDAC"), (unsigned short)vgpc);
-	dwr(glob + 0x20, (unsigned short)sbuf);   /* SYN22K writes its mix to SBUF */
 
 	/* CDDAC frame manager */
 	fmcd = sym("RES.FM.CDDAC");
@@ -259,7 +263,18 @@ static int boot(const char *img)
 	if (wait_for(sym("MEIO0430.MEIO_CMD"), 0, 1000)) { printf("MEIO cmd 2 not taken\n"); return 1; }
 	if (verbose) printf("codec up\n");
 
-	/* link SYN22K then CDDAC000 (CDDAC000 reads SBUF that SYN22K fills) */
+	/* Wire the output chain SYN22K -> SBUF -> INT2244 -> IOUT -> vGPC ->
+	   CDDAC000 (STATUS.md / syn21.sh).  Every ring pointer is its reserve
+	   symbol + 1 (IBM's convention). */
+	dwr(glob + 0x20,  (unsigned short)(sbuf + 1));  /* SYN22K out  -> SBUF */
+	dwr(intd + 0xc4,  (unsigned short)(sbuf + 1));  /* INT2244 in  <- SBUF */
+	dwr(intd + 0xc6,  (unsigned short)(iout + 1));  /* INT2244 out -> IOUT */
+	dwr(vgpc + 4,     (unsigned short)(iout + 1));  /* CDDAC in    <- IOUT */
+	dwr(vgpc + 6,     0x100);
+
+	/* link INT2244 (resampler), SYN22K (synth), then CDDAC000 (codec feed) */
+	link_task("TASK.INT2244", fmcd);
+	if (health("INT2244 linked")) return 1;
 	link_task("TASK.SYN22K", fmcd);
 	if (health("SYN22K linked")) return 1;
 	link_task("TASK.CDDAC000", fmcd);
@@ -280,6 +295,7 @@ static int boot(const char *img)
    IBM's (see syneng.h / docs/MIDI.md): 15 words from VCB+2. */
 #define PFTW 2048UL          /* PFT pool, words */
 #define NSAMP 512            /* signed-8bit samples in the source = 256 words */
+#define VCBW 0x28            /* VCB size in words (IBM) */
 static int play_note(int periods, int hold_ms)
 {
 	unsigned long phys, bsize, vcb0, dbuf, glob, pftphys, dataphys;
@@ -309,15 +325,30 @@ static int play_note(int periods, int hold_ms)
 	dma_put(0, pft, 6);                        /* PFT entry 0 at buffer start */
 	pftphys = phys;
 
+	if (verbose) {   /* read back what the DSP will actually bus-master */
+		unsigned short chk[3]; unsigned char sb[8]; int q;
+		dma_get(0, chk, 6);
+		printf("PFT readback: %04x %04x %04x (want %04x %04x %04x, dataphys=%08lx)\n",
+		       chk[0], chk[1], chk[2], pft[0], pft[1], pft[2], dataphys);
+		dma_get(2 * PFTW, sb, 8);
+		printf("sample[0..7]:");
+		for (q = 0; q < 8; q++) printf(" %d", (signed char)sb[q]);
+		printf(" (want:");
+		for (q = 0; q < 8; q++) printf(" %d", (signed char)samp[q]);
+		printf(")\n");
+	}
+
 	vcb0 = sym("RES.VCB0"); dbuf = sym("RES.DBUF"); glob = sym("SYN22K.GLOBAL");
 	memset(b, 0, sizeof b);
 	b[0]  = 0x6000;                            /* +1 level (log) */
 	b[2]  = 0x100;                             /* +3 release rate */
 	b[3]  = 0x4000;                            /* +4 pan centre */
 	b[4]  = 0;                                 /* +5 pitch: play at source rate */
-	b[7]  = pft[0]; b[8] = pft[1];             /* +8/+9 PFT phys */
+	b[7]  = (unsigned short)(pftphys & 0xffff);        /* +8/+9 PFT phys (the table, */
+	b[8]  = (unsigned short)(pftphys >> 16);           /*   NOT the sample it points at) */
 	b[9]  = 1;                                 /* +0xA total PFT entries */
-	b[10] = pft[0]; b[11] = pft[1];            /* +0xB/+0xC loop PFT phys (loopent=0) */
+	b[10] = (unsigned short)(pftphys & 0xffff);        /* +0xB/+0xC loop PFT phys */
+	b[11] = (unsigned short)(pftphys >> 16);           /*   (loopent=0, so = pft start) */
 	b[12] = 1;                                 /* +0xD loop entries */
 	b[13] = 0x1c;                              /* +0xE command: voice on */
 	b[14] = (unsigned short)((dbuf / 2) | 0x8000); /* +0xF per-voice DMA scratch */
@@ -326,6 +357,21 @@ static int play_note(int periods, int hold_ms)
 
 	printf("note on: %ld Hz looped, voice 0.  ERRIDENT=%04x\n",
 	       (long)periods * 22050L / NSAMP, drd(sym("ERRIDENT")));
+	if (verbose) {   /* DSP-side truth over time: does the voice stay live + mix output? */
+		unsigned long sb = sym("RES.SBUF"), io = sym("RES.IOUT");
+		unsigned short s[0x100], vb[VCBW]; int q, t;
+		for (t = 0; t < 6; t++) {
+			long pks = 0, pki = 0;
+			msleep(250);
+			mw_dread(base, (unsigned short)((vcb0) / 2), vb, VCBW);
+			mw_dread(base, (unsigned short)(sb / 2), s, 0x80);
+			for (q = 0; q < 0x80; q++) { long a = (short)s[q]; if (a < 0) a = -a; if (a > pks) pks = a; }
+			mw_dread(base, (unsigned short)(io / 2), s, 0x100);
+			for (q = 0; q < 0x100; q++) { long a = (short)s[q]; if (a < 0) a = -a; if (a > pki) pki = a; }
+			printf("  t=%dms cmd=%04x dptr=%04x SBUFpeak=%ld IOUTpeak=%ld kick=%04x\n",
+			       (t + 1) * 250, vb[0x0e], vb[0x0f], pks, pki, drd(glob + 0xa));
+		}
+	}
 	if (hold_ms) {
 		msleep(hold_ms);
 		dwr(vcb0 + 0x1c, 0);               /* +0xE=0: hard stop voice 0 */
