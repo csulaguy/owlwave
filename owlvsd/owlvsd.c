@@ -136,10 +136,16 @@ static ULONG do_getdevcaps( PVOID pReq )
 {
     PVSD_GETDEVCAPS_PARMS p = (PVSD_GETDEVCAPS_PARMS)pReq;
     if( !p ) return VSDERR_MISSING_PARAMETER;
-    /* report: we can stream and we have a volume control. Start all-false, then
-       the MCD's DC_* indices we support get set true in milestone 3 once the
-       exact index map is confirmed against the amp-mixer MCD. */
+    /* bSupports[] indexed by DC_* (os2medef.h): advertise a playback audio
+       device with volume. */
     owl_memset( p->bSupports, 0, sizeof(p->bSupports) );
+    p->bSupports[0]  = 1;   /* DC_HASAUDIO      */
+    p->bSupports[2]  = 1;   /* DC_HASVOLUME     */
+    p->bSupports[11] = 1;   /* DC_CANPLAY       */
+    p->bSupports[17] = 1;   /* DC_CANWRITE      */
+    p->bSupports[18] = 1;   /* DC_HASDATATYPES  */
+    p->bSupports[31] = 1;   /* DC_HASPOSITION   */
+    p->bSupports[34] = 1;   /* DC_HASCONNECTOR  */
     p->ulMax_Caps = OWLVSD_DC_MAX_DEVCAP;
     p->ulNum_Caps = OWLVSD_DC_MAX_DEVCAP;
     vlog( "GETDEVCAPS", 0, 0 );

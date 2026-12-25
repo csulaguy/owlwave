@@ -13,9 +13,11 @@ mkdir -p out
 
 wcc386 -bt=os2 -bd -mf -6r -zq -wx -fo=out/owlvsd.obj owlvsd.c
 
-wlink op q system os2v2_dll name out/owlvsd.dll \
-  op map=out/owlvsd.map file out/owlvsd.obj \
+# Registered VSD name is OWLMWVSD: an 8-char swap-in for IBM's MWAVEVSD so the
+# MMPM2.INI VSDDRIVER= values can be repointed cleanly. See docs/MMPM.md.
+wlink op q system os2v2_dll name out/owlmwvsd.dll \
+  op map=out/owlmwvsd.map file out/owlvsd.obj \
   library "$MMPM2LIB" \
   export 'VSDEntry'.1
 
-echo "built: $(ls -l out/owlvsd.dll | awk '{print $5, $NF}')"
+echo "built: $(ls -l out/owlmwvsd.dll | awk '{print $5, $NF}')"

@@ -16,26 +16,46 @@ call RxFuncAdd 'SysLoadFuncs','RexxUtil','SysLoadFuncs'
 call SysLoadFuncs
 
 say 'MMPM2.INI =' ini
-apps = SysIni(ini,'ALL:')
-if apps = 'ERROR:' then do
-   say 'cannot read' ini '- is MMPM/2 installed?'
-   exit 1
+Apps.0 = 0
+r = SysIni(ini, 'ALL:', 'Apps.')
+say 'all-apps: rc="'r'" Apps.0='Apps.0
+if datatype(Apps.0,'W') = 0 then do
+   say 'stem not populated - trying buffer form'
+   buf = SysIni(ini, 'ALL:')
+   say 'buffer len='length(buf)
+   i = 0
+   do while buf \= ''
+      parse var buf one '00'x buf
+      if one = '' then leave
+      i = i + 1
+      Apps.i = one
+   end
+   Apps.0 = i
+   say 'parsed' i 'apps from buffer'
 end
 
-n = 0
-do while apps \= ''
-   parse var apps app '00'x apps
-   if app = '' then iterate
-   n = n + 1
+do a = 1 to Apps.0
+   app = Apps.a
    /* show amp-mixer / audio / VSD-ish apps in full; just name the rest */
    up = translate(app)
    if pos('AMP',up)>0 | pos('AUDIO',up)>0 | pos('VSD',up)>0 ,
       | pos('MIX',up)>0 | pos('WAVE',up)>0 | pos('MWAVE',up)>0 then do
       say '==== app:' app '===='
-      keys = SysIni(ini,app,'ALL:')
-      do while keys \= ''
-         parse var keys key '00'x keys
-         if key = '' then iterate
+      Keys.0 = 0
+      rk = SysIni(ini, app, 'ALL:', 'Keys.')
+      if datatype(Keys.0,'W') = 0 then do
+         kbuf = SysIni(ini, app, 'ALL:')
+         ki = 0
+         do while kbuf \= ''
+            parse var kbuf kone '00'x kbuf
+            if kone = '' then leave
+            ki = ki + 1
+            Keys.ki = kone
+         end
+         Keys.0 = ki
+      end
+      do k = 1 to Keys.0
+         key = Keys.k
          val = SysIni(ini,app,key)
          /* strip a trailing NUL; show printable, else just the length */
          if right(val,1) = '00'x then val = left(val,length(val)-1)
@@ -50,5 +70,5 @@ do while apps \= ''
    end
    else say '(app:' app')'
 end
-say '----' n 'apps total. Look for the amp-mixer record and its VSD-DLL key.'
+say '----' Apps.0 'apps total. Look for the amp-mixer record and its VSD-DLL key.'
 exit 0
