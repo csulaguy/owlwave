@@ -88,13 +88,43 @@ constants/struct layouts we use, exactly as the driver's `mwdd.h` does, and keep
 IBM's headers local as reference. (Fallback never needed: the DLL-reverse of
 `MWAVEVSD.DLL` is moot now.)
 
-## Registration
+## Registration (step 2) — mechanism + on-box plan
 
-Audio VSDs are registered through MMPM/2 install (MINSTALL + `CARDINFO.RC`):
-RCDATA block names the VSD driver (IBM's is `AUDIOIF`), and MMPM2.INI gets
-`RESOURCEDLL=`/`RCID=` for the VSD resource DLL (the RIFF datatype/rate table).
-Quick manual swap on a box with MMPM/2 up: change the amp-mixer `VSDDRIVER=`
-statement to our DLL. Full details need the toolkit's AUDINST/VSDRC samples.
+An audio VSD is bound to an amp-mixer device record in **`\MMOS2\MMPM2.INI`**
+(a binary PM profile, edited with `PrfWriteProfileString` / the MMPM install
+APIs, not a text editor). IBM's installer (`MINSTALL` reading `CONTROL.SCR` +
+`CARDINFO.DLL`) writes that record; the `CARDINFO` RCDATA block carries the VSD
+driver name and the `RESOURCEDLL=`/`RCID=` pointer to the datatype/rate table.
+IBM's 755 install registered an amp-mixer (`AMPMIX01`?) bound to its Mwave VSD.
+
+Two ways to point MMPM/2 at `owlvsd.dll` — both need the 755 and a round or two
+of iterate-and-test, so they are NOT done offline:
+
+1. **Quick repoint (try first).** The box already has a Mwave amp-mixer record in
+   MMPM2.INI from IBM's install. Dump that record, find the key naming the VSD
+   DLL, and repoint it to `OWLVSD.DLL` with a tiny REXX
+   (`SysIni`) or C (`PrfWriteProfileString`). No MINSTALL. Fastest path to a
+   first sound; good enough to validate the DLL.
+2. **Clean install.** A `CARDINFO.RC`/`CONTROL.SCR` pair declaring an OwlWave
+   amp-mixer device (device name, ID, the 44100/16/2 RIFF datatype row, VSD
+   driver = owlvsd) run through `MINSTALL`. The shippable one-step installer;
+   model on the toolkit `samples/mm` + IBM's `aud/f/CONTROL.SCR`.
+
+**Exact first on-box action (needs box, no reboot):** copy `OWLVSD.DLL` to
+`\MMOS2\DLL`, then dump the amp-mixer section of `MMPM2.INI` to read the real
+app/key names and current VSD binding:
+
+```rexx
+/* list MMPM2.INI apps, then keys of the amp-mixer app */
+call RxFuncAdd 'SysLoadFuncs','RexxUtil','SysLoadFuncs'; call SysLoadFuncs
+apps = SysIni('C:\MMOS2\MMPM2.INI','ALL:')
+/* find the amp-mixer app, enumerate its keys, print the VSD-DLL value */
+```
+
+Picking up a new/changed VSD binding generally needs the multimedia subsystem to
+restart — i.e. a desktop restart, which the user does (house rule: no remote
+reboot). Expect to iterate here: the DC_* devcaps index map and the amp-mixer
+app/key names get confirmed from the live INI during this step.
 
 ## Module shape (mirrors IBM's audio sample)
 
