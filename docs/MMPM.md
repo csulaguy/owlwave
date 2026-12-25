@@ -63,19 +63,30 @@ Note: there is **no** VSD_WRITE/VSD_STATUS/VSD_START — those map onto
 `VSD_DDCMD`+`DDCMD_*`. Volume → `MWDD_VOLUME` ioctl; PCM → the `OWLMW$` stream
 path `owlplay` already proves.
 
-## THE remaining blocker: numeric constants + struct offsets
+## Numeric constants — RESOLVED (IBM OS/2 Toolkit 4.5, public mirror)
 
-The EDM2 pages give every name and field list but **no numeric values** for any
-`VSD_*`, `DDCMD_*`, `DC_*`, or `VSDERR_*`, and no struct binary layout. Those are
-in the MMPM/2 Toolkit headers `VSDCMDS.H`, `OS2MEDEF.H`, `MCIOS2.H`, `SHDD.H`
-(normally `\MMOS2\MMTOOLKT\H`). Confirmed NOT in Open Watcom's os2 headers
-(`os2me.h`/`mmdrvos2.h`/`ssm.h`/`os2medef.h`/`mcios2.h` have the MCI layer but
-none of the VSD command set). Two ways to get them:
-1. **Find the IBM Device Driver Source Kit / MMPM/2 Toolkit** (ships VSDCMDS.H +
-   the full audio-VSD sample: AUDIOIF.C, VSDOPEN.C, VSDSET.C, VSDMAN.C,
-   DDCMD.C …). Clean path.
-2. **Reverse IBM's `MWAVEVSD.DLL`** VSDEntry dispatch for the code values +
-   offsets. Self-sufficient fallback; we have the DLL.
+The MMPM/2 Toolkit headers Open Watcom omits are public at
+**github.com/bitwiseworks/os2tk45** (IBM Developer's Toolkit 4.5). Stashed
+locally for the build at `/root/os2tk45/h/` (reference only). Values in hand:
+
+- `vsdcmds.h` — VSDEntry commands: VSD_OPEN=3, VSD_CLOSE=4, VSD_RESOURCE=5,
+  VSD_SAVE=7, VSD_RESTORE=8, VSD_GETDEVCAPS=10, VSD_ESCAPE=11, VSD_SET=26,
+  VSD_QUERY=27, VSD_DDCMD=31, VSD_STOP=40, VSD_USER=1000; all VSDERR_* (0..36+);
+  and the VSD_*_PARMS structs.
+- `shdd.h` — DDCMD data path: DDCMD_SETUP=0, READ=1, WRITE=2, STATUS=3,
+  CONTROL=4, REG_STREAM=5, DEREG_STREAM=6; DDCMDCONTROL.ulCmd START=1/STOP=2/
+  PAUSE=3/RESUME=4; structs DDCMDCOMMON, DDCMDREADWRITE, DDCMDREGISTER,
+  DDCMDCONTROL, DDCMDSETUP, DDCMDSTATUS.
+- `os2medef.h`, `os2mixer.h`, `spcb.h`, `acb.h`, `dcb.h`, `audio.h` — types,
+  mixer, stream/device control blocks.
+- `samples/mm/admct/` — a complete working audio **MCD** (audiomcd.c, admcplay.c,
+  admcopen.c, DDCMD handling): the reference for how the MCD drives VSDEntry.
+
+Licensing: we do NOT vendor IBM's headers into this public repo. We author our
+own minimal `owlvsd` interface header (Paul Khoury copyright) with just the
+constants/struct layouts we use, exactly as the driver's `mwdd.h` does, and keep
+IBM's headers local as reference. (Fallback never needed: the DLL-reverse of
+`MWAVEVSD.DLL` is moot now.)
 
 ## Registration
 
@@ -107,7 +118,8 @@ statement to our DLL. Full details need the toolkit's AUDINST/VSDRC samples.
 ## Build
 
 32-bit: `wcc386 -bt=os2 -bd` + `wlink ... system os2v2_dll export VSDEntry.1`.
-Headers present: `/opt/watcom/h/os2/{os2me.h,mmdrvos2.h,ssm.h,mmioos2.h}` (MCI
-layer only). Still needed: `VSDCMDS.H`/`OS2MEDEF.H`/`MCIOS2.H`/`SHDD.H` from the
-MMPM/2 Toolkit, or their values recovered from `MWAVEVSD.DLL`.
+Headers: Watcom's `/opt/watcom/h/os2/` for the base/PM/MCI layer; the VSD layer
+(`vsdcmds.h`/`shdd.h`/`os2mixer.h`/`spcb.h`) from `/root/os2tk45/h/` for reference
+while we write owlvsd's own interface header.
 Reference DLL: `ibm/os2/aud/f/DLL/MWAVEVSD.DLL` (IBM, LX, exports `VSDEntry @1`).
+Reference MCD: `os2tk45 samples/mm/admct/` (full audio MCD that drives a VSD).
