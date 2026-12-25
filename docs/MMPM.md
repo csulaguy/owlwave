@@ -230,6 +230,25 @@ Fix: pass the real base (`MWDD_IOBASE` 0x4e30, `OWLMWDD.SYS`'s own default for t
 board) in both ioctls. Proper driver-side follow-up: treat `x.base == 0` as "keep
 current" instead of clobbering, so no client can nuke the base.
 
+## Wall 4 — reset now hits the hardware, but it's the *wrong* reset
+
+With the base fixed the stuck loop turned into a sustained screaming tone — the
+reset was finally reaching 0x4e30, but `MWDD_RESET` is the **hard image-swap reset**
+(`hw_reset_halted`) meant for owlsyn/owlmidi taking the DSP to load their own image.
+Two problems: it leaves the analog codec toning, and it sets
+`owl_bootrc = OWLB_NOSTART`, which makes the very next `RP_CLOSE` **skip**
+`owl_dsp_stop()` — `strategy.c` guards the clean stop on `owl_bootrc == OWLB_OK`.
+So we were disabling the exact clean-stop that was about to run.
+
+Fix: `dev_close` sends no ioctl — it just `DosClose`s the handle. `OWLMW$` stops
+output cleanly on `RP_CLOSE` via `owl_dsp_stop()`: zero the ring, stop taking PCM,
+unlink the CDDAC000 playback task so the DAC goes silent, DSP stays booted for an
+instant restart. Since no base-0 ioctl is ever sent, `mw_base` stays 0x4e30 and the
+close path drives the real hardware.
+
+**Result: `TEST.WAV` plays through MMPM/2 and stops clean — no loop, no tone.** The
+full MCI -> MDM -> MCD -> owlvsd -> SSM -> OWLMW$ -> DSP path works end to end.
+
 ## Operational lessons (the expensive ones)
 
 - **Warm reboots hang this 755CX when the Mwave DSP has been touched.**
