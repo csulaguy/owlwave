@@ -40,6 +40,7 @@ typedef struct {
     ULONG   rate, bits, chan;
     ULONG   volume;        /* 0..100 */
     ULONG   streamTime;    /* ms played, for DDCMD_STATUS */
+    ULONG   devtype;       /* VSD_DEVTYPE_* from VSD_OPEN ulCategory */
 } OWLINST;
 
 /* ---- tiny CRT-free helpers ---- */
@@ -119,6 +120,7 @@ static ULONG do_open( ULONG ulFlags, PVOID pReq )
         return VSDERR_INSUFFICIENT_MEMORY;
     owl_memset( in, 0, sizeof(OWLINST) );
     in->rate = 44100; in->bits = 16; in->chan = 2; in->volume = 100;
+    in->devtype = p->ulCategory;   /* MCI_DEVTYPE_*: 7 wave, 8 seq, 9 ampmix */
 
     /* default PCM format from the audio-open block if present */
     if( p->pDevInfo ) {
@@ -128,27 +130,31 @@ static ULONG do_open( ULONG ulFlags, PVOID pReq )
         if( a->ulChannels )      in->chan = a->ulChannels;
     }
     p->hvsd = (HVSD)in;            /* hand the instance back as the handle */
-    vlog( "OPEN", (ULONG)in, in->rate );
+    vlog( "OPEN", (ULONG)in, in->devtype );
     return VSDERR_SUCCESS;
 }
 
-static ULONG do_getdevcaps( PVOID pReq )
+static ULONG do_getdevcaps( OWLINST *in, ULONG ulFlags, PVOID pReq )
 {
     PVSD_GETDEVCAPS_PARMS p = (PVSD_GETDEVCAPS_PARMS)pReq;
+    ULONG dt = in ? in->devtype : 0;
     if( !p ) return VSDERR_MISSING_PARAMETER;
-    /* bSupports[] indexed by DC_* (os2medef.h): advertise a playback audio
-       device with volume. */
+    /* bSupports[] indexed by DC_* (os2medef.h). The role depends on the device
+       category: an amp-mixer (9) must report DC_CAN_MIX or the amp-mixer MCD
+       aborts the open; a waveaudio (7) reports play/write. */
     owl_memset( p->bSupports, 0, sizeof(p->bSupports) );
     p->bSupports[0]  = 1;   /* DC_HASAUDIO      */
     p->bSupports[2]  = 1;   /* DC_HASVOLUME     */
-    p->bSupports[11] = 1;   /* DC_CANPLAY       */
-    p->bSupports[17] = 1;   /* DC_CANWRITE      */
-    /* NOT HASDATATYPES/HASCONNECTOR/HASPOSITION yet: advertising them makes the
-       amp-mixer MCD probe a datatype/connector table we don't publish, and the
-       open fails with MCIERR_INI_FILE. Add them once that table is modelled. */
+    if( dt == VSD_DEVTYPE_AMPMIX ) {
+        p->bSupports[34] = 1;   /* DC_HASCONNECTOR */
+        p->bSupports[47] = 1;   /* DC_CAN_MIX      */
+    } else {                    /* waveaudio / sequencer / unknown: playback */
+        p->bSupports[11] = 1;   /* DC_CANPLAY      */
+        p->bSupports[17] = 1;   /* DC_CANWRITE     */
+    }
     p->ulMax_Caps = OWLVSD_DC_MAX_DEVCAP;
     p->ulNum_Caps = OWLVSD_DC_MAX_DEVCAP;
-    vlog( "GETDEVCAPS", 0, 0 );
+    vlog( "GETDEVCAPS", ulFlags, dt );
     return VSDERR_SUCCESS;
 }
 
@@ -263,7 +269,7 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
         return do_open( ulFlags, pRequest );
 
     case VSD_GETDEVCAPS:
-        return do_getdevcaps( pRequest );
+        return do_getdevcaps( in, ulFlags, pRequest );
 
     case VSD_RESTORE:                 /* acquire hardware: open OWLMW$ */
         if( !in ) return VSDERR_INVALID_HVSD;
@@ -285,6 +291,16 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
     case VSD_QUERY:
         if( !in ) return VSDERR_INVALID_HVSD;
         vlog( "QUERY", ulFlags, 0 );
+        return VSDERR_SUCCESS;
+
+    /* amp-mixer query ops: accept so the MCD's mixer setup completes. The
+       caller's parm block is left as-is (zeroed defaults) for this pass; the
+       trace tells us which ones the MCD actually needs populated. */
+    case VSD_QUERYMIXSTATE:
+    case VSD_QUERYMIXCONNECTIONS:
+    case VSD_QUERYMIXCONTROL:
+    case VSD_QUERYMIXLINE:
+        vlog( "QUERYMIX", ulFunc, ulFlags );
         return VSDERR_SUCCESS;
 
     case VSD_DDCMD:

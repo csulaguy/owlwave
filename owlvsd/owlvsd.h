@@ -57,12 +57,25 @@ typedef struct _OWL_E_DCB {         /* extended device control block (packed) */
 #define VSD_QUERY              27
 #define VSD_DDCMD              31
 #define VSD_STOP               40
+#define VSD_QUERYMIXSTATE      54
+#define VSD_QUERYMIXCONNECTIONS 55
+#define VSD_QUERYMIXCONTROL    56
+#define VSD_QUERYMIXLINE       57
 #define VSD_USER             1000
+
+/* ---- device category (VSD_OPEN_PARMS.ulCategory = MCI_DEVTYPE_*) ---- */
+#define VSD_DEVTYPE_WAVEAUDIO   7
+#define VSD_DEVTYPE_SEQUENCER   8
+#define VSD_DEVTYPE_AMPMIX      9
 
 /* ---- VSD_SET / VSD_QUERY sub-functions (ulFlags) ---- */
 #define VSD_SETVOLUME           2
 #define VSD_SETDATATYPE         9
 #define VSD_SETCONNECTOR       17
+#define VSD_SETAUDIOATTRIBUTES 27
+#define VSD_SETMIXSTATE        28
+#define VSD_SETMIXCONNECTIONS  29
+#define VSD_SETMIXCONTROL      30
 /* VSD_QUERY uses the same sub-function numbers as VSD_SET. */
 
 /* ---- VSD_SETVOLUME ulFlags bits ---- */

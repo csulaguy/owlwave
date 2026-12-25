@@ -40,6 +40,14 @@ int main( int argc, char **argv )
     printf( "PM: hab=%lx hmq=%lx (0 hmq => no PM queue in this session)\n",
             (ULONG)hab, (ULONG)hmq );
 
+    /* Non-Mwave MCI devices (never touch our VSD): if these ALSO give
+       MCIERR_INI_FILE, MDM is broken system-wide, not because of us. */
+    puts( "--- probe: open cdaudio (IBM, non-Mwave) ---" );
+    if( !mci( "open cdaudio alias c shareable wait" ) ) mci( "close c wait" );
+
+    puts( "--- probe: open digitalvideo (IBM, non-Mwave) ---" );
+    if( !mci( "open digitalvideo alias dv shareable wait" ) ) mci( "close dv wait" );
+
     puts( "--- probe: open amp-mixer by type ---" );
     if( !mci( "open ampmix alias m shareable wait" ) ) mci( "close m wait" );
 
