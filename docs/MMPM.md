@@ -275,3 +275,63 @@ via `OWLMW$` ioctls. To retarget another Windows-only PCMCIA codec under OS/2:
 keep the entire MMPM/MCD/SSM/DDCMD machinery above verbatim and reimplement just
 those three against the new card's PDD. The waveform/SPCB negotiation, the DDCMD
 geometry, and the acquire/restore dance are card-independent.
+
+---
+
+# Technical notes: from "it plays" to "everything plays" (2026-12-26, cont.)
+
+Wall 4 got a `.WAV` playing and stopping clean, but only for files that happen to be
+44.1 kHz/16-bit/stereo. Making *arbitrary* audio (system sounds, voice, MP3-via-MCI)
+play smoothly took three more steps, all in `owlvsd`.
+
+## Wall 5 - format mismatch (garbage for every real sound)
+
+`TEST.WAV` was 44.1/16/2 and played clean; every system sound is **11.025 kHz /
+8-bit / mono** (`\MMOS2\SOUNDS\*.wav`). The DSP ring is hardwired to 44.1/16/stereo
+(`dd/owlpcm.c`), and we wrote the raw bytes through - so they played ~4x too fast,
+8-bit read as 16-bit, mono as stereo = garbage.
+
+Fix: `write_pcm()` converts each buffer to 44.1/16/2 before it hits the ring -
+nearest-neighbour resample via a 16.16 phase accumulator carried across buffers
+(`step = inRate<<16 / 44100`), 8-bit unsigned -> 16-bit signed (centre 128), mono ->
+stereo by duplication. Native 44.1/16/2 keeps a straight-through fast path.
+
+## Wall 6 - continuous audio underran and thrashed
+
+Short clips were clean; anything longer (startup sound, a voice clip, MP3) played and
+then thrashed. The DSP ring is tiny (~0.07 s) and *fixed in the DSP image*. Our
+`DDCMD_WRITE` drained each buffer synchronously on the SSM thread and only reported
+complete at the end, so between buffers the SSM round-trip outlasted the ring and the
+free-running CDDAC looped stale samples.
+
+Fix: decouple SSM delivery from ring pacing (the model OwlAmp already uses - a
+continuous feed loop).
+- A background **drain thread** (DosCreateThread, time-critical so it preempts the
+  resampler/SSM on the 75 MHz box) continuously moves PCM from a host FIFO into the
+  DSP ring at playback pace.
+- `DDCMD_WRITE` converts and appends to the FIFO (`sink_pcm`/`fifo_append`), then
+  reports complete; it only blocks when the FIFO is near full.
+- SPSC ring (one producer DDCMD_WRITE, one consumer thread), no semaphores.
+- End-of-stream (`in->eos`, FIFO empty) -> flush a silence tail; `dev_close` drains
+  the FIFO, joins the thread, then `DosClose` (clean `owl_dsp_stop`).
+
+FIFO **size is the subtle part**: it is a *cushion*, not a deep buffer. 512 KB (~3 s)
+buffered so far ahead that the MCD saw buffers complete early (teardown before the
+audio finished) and stop left seconds of backlog draining as a long tone. 64 KB
+(~0.37 s) is big enough to ride out the inter-buffer gap but small enough that the
+producer blocks draining through it - so completion stays ~in step with real playback
+and stop is responsive.
+
+## System sounds (WPS events)
+
+Separate from the VSD: on this box no scheme was applied - `SoundSchemeName` unset and
+`OS2.INI:PM_SoundEvents` empty - so there were simply no event->WAV mappings and
+nothing *could* play (not only the acquire question). Schemes live in
+`OS2SYS.INI` app `PM_SOUNDS_<NAME>`, keys 0..12 (one per PM event: 0 Warning,
+1 Info, 2 Error, 3 OpenWin, 4 CloseWin, 5 Drag, 6 Drop, 7 Startup, 8 Shutdown,
+9 Shred, 10 Lockup, 11 Alarm, 12 ProgramError), value = WAV path + NUL. Applying a
+scheme = copy those into `OS2.INI:PM_SoundEvents` + set `SoundSchemeName`. Do it with
+the Prf API via REXX `SysIni` (`owlvsd/tools/sndscheme.cmd`) - NEVER byte-edit
+`OS2SYS.INI` (a wrong offset there can make the box unbootable). Reboot after. A
+window-less event sound still depends on the device being acquirable; the Media
+Player's Play button (focused) is the reliable acquire path.
