@@ -24,9 +24,10 @@ ring over port I/O, so there's no >16&nbsp;MB buffer to get wrong.
 - **One file** — `OWLMWDD.SYS` is the whole audio driver. The only IBM module still needed is the
   board-power driver `MWBD0400.SYS`.
 
-**Planned:** DSP-native wavetable MIDI (IBM's SYN22K synth, ported from the Linux side), an MMPM/2
-VSD so system sounds and MCI apps route through it, APM suspend/resume reload, and **OwlAmp**, a
-skinned MP3 player (libmad) that reads Winamp 2.x classic skins.
+**Planned:** DSP-native wavetable MIDI (IBM's SYN22K synth, ported from the Linux side — see the
+port plan in [`docs/MIDI.md`](docs/MIDI.md)), an MMPM/2 VSD so system sounds and MCI apps route
+through it, APM suspend/resume reload, and **OwlAmp**, a skinned MP3 player (libmad) that reads
+Winamp 2.x classic skins.
 
 ## Status
 
