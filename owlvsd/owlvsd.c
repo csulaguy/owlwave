@@ -151,16 +151,16 @@ static ULONG dev_open( OWLINST *in )
 static void dev_close( OWLINST *in )
 {
     if( in->opened ) {
-        /* Halt the DSP before closing. Opening OWLMW$ boots the DSP and the
-           CDDAC free-runs the ring immediately, so a stream that ends (or never
-           delivers data) would leave it looping stale samples = a stuck tone,
-           even across a warm reboot. MWDD_RESET halts it; the next open re-boots
-           the DSP, so this is safe. */
-        MWDD_XFER x;
-        ULONG plen = sizeof x, dlen = 0;
-        x.base = MWDD_IOBASE; x.addr = 0; x.count = 0;
-        DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_RESET, &x, sizeof x, &plen,
-                     0L, 0L, &dlen );
+        /* Just close the handle. OWLMW$ stops output cleanly on RP_CLOSE via
+           owl_dsp_stop(): it zeros the ring, stops taking PCM, and unlinks the
+           CDDAC000 playback task so the DAC goes silent, leaving the DSP booted
+           for an instant restart on the next open.
+
+           Do NOT send MWDD_RESET here: that is the hard image-swap reset
+           (hw_reset_halted) meant for owlsyn/owlmidi taking the DSP, and it (a)
+           leaves the codec screaming a sustained tone and (b) sets
+           owl_bootrc=OWLB_NOSTART, which makes the following RP_CLOSE *skip* the
+           graceful owl_dsp_stop() - the exact opposite of a clean stop. */
         DosClose( in->hdev );
         in->opened = 0; in->hdev = 0;
     }
