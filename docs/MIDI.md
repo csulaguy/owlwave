@@ -111,6 +111,22 @@ needs ring 0.
   physical PFT entries; write VCBs via `DWRITE`; parse the MIDI file; pace events.
 - Then port `mwtrk.c`'s tracker UI on top (talks to the same driver).
 
+## Chosen approach (decided 2026-12-25)
+
+Three DSP images exist (`tools/mkimages.sh`): `play.img` (PCM only — what the driver boots now),
+`syni.img` (wavetable synth alone), `syna.img` (**both** PCM + synth, synth plus a separate PCM vGPC).
+
+**`owlsyn.exe` boots `syni.img` itself via IOPL ports** — reusing the *proven* `mwplay.c` boot
+(reset → load → INIX → codec, all port I/O) plus the SYN22K additions above — and uses the driver
+**only for the sub-16MB DMA buffer** (`MWDD_DMAINFO` + `MWDD_DMAWRITE`, already built & verified).
+So **no further driver changes or reboots** are needed to iterate the synth: just rerun `owlsyn`.
+This keeps the working PCM driver untouched (no regression risk) and mirrors the Linux split
+(`syneng.h` is user-space; the kernel only provides DMA + ports).
+
+Later, once the synth works, fold it into the driver by booting `syna.img` (one image → PCM *and*
+MIDI through `OWLMW$`, for the MMPM/2 VSD). That needs the resident firmware buffer grown to ~26 KB
+and the symbols regenerated from `syna.sym`.
+
 ## Milestones (next-session order)
 
 1. **DMA buffer** in the driver (VMAlloc + lock + phys block map) + `MWDD_DMAINFO`; verify over remd.
