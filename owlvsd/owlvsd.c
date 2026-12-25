@@ -47,7 +47,13 @@ typedef struct {
     ULONG   volume;        /* 0..100 */
     ULONG   streamTime;    /* ms played, for DDCMD_STATUS */
     ULONG   devtype;       /* VSD_DEVTYPE_* from VSD_OPEN ulCategory */
+    ULONG   phase;         /* 16.16 resample accumulator, carried across buffers */
 } OWLINST;
+
+/* The DSP ring is hardwired to 44.1 kHz / 16-bit / stereo (see dd/owlpcm.c), so
+   anything else (every system sound is 11.025 kHz/8-bit/mono) must be converted
+   before it hits OWLMW$ or it plays as garbage. */
+#define OWL_DSP_RATE  44100L
 
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
@@ -302,6 +308,67 @@ static ULONG do_set( OWLINST *in, ULONG ulFlags, PVOID pReq )
 }
 
 /* DDCMD data path (VSD_DDCMD). pReq's first ULONG is the DDCMD_* code. */
+/* Spin-drain n bytes of native 44.1/16/stereo PCM into the DSP ring. The ring is
+   paced by the CDDAC read pointer, so a short DosWrite means "ring full": yield and
+   retry. Bounded so a dead ring can't wedge the SSM thread. Returns bytes taken. */
+static ULONG drain_dsp( OWLINST *in, UCHAR *buf, ULONG n )
+{
+    ULONG off = 0, got, spins = 0;
+    while( off < n && spins < 20000 ) {
+        got = 0;
+        if( DosWrite( in->hdev, buf + off, n - off, &got ) ) break;
+        if( got ) { off += got; spins = 0; }
+        else      { DosSleep( 5 ); spins++; }
+    }
+    return off;
+}
+
+/* Convert one buffer from the instance's negotiated format to the DSP's native
+   44.1 kHz / 16-bit / stereo and drain it. Nearest-neighbour resample via a 16.16
+   phase accumulator carried across buffers (in->phase) for continuity; 8-bit
+   unsigned -> 16-bit signed; mono -> stereo by duplication. Without this, every
+   non-44.1/16/2 sound (i.e. every system sound - they're 11.025k/8-bit/mono) plays
+   as garbage. */
+static void write_pcm( OWLINST *in, UCHAR *p, ULONG bytes )
+{
+    ULONG inBps   = in->bits ? in->bits : 16;
+    ULONG inCh    = in->chan ? in->chan : 2;
+    ULONG inRate  = in->rate ? in->rate : OWL_DSP_RATE;
+    ULONG inFrame = ( inBps / 8 ) * inCh;
+    ULONG nIn, step, phase, si;
+    SHORT out[512 * 2];        /* chunk: up to 512 stereo frames */
+    ULONG oi = 0;
+
+    if( !inFrame ) inFrame = 4;
+
+    if( inRate == OWL_DSP_RATE && inBps == 16 && inCh == 2 ) {
+        drain_dsp( in, p, bytes );     /* already native - no conversion */
+        return;
+    }
+
+    nIn = bytes / inFrame;
+    if( !nIn ) return;
+    step  = ( inRate << 16 ) / OWL_DSP_RATE;   /* input frames per output frame */
+    phase = in->phase;
+    while( ( si = ( phase >> 16 ) ) < nIn ) {
+        UCHAR *f = p + si * inFrame;
+        SHORT  L, R;
+        if( inBps == 8 ) {                     /* unsigned 8-bit, centre 128 */
+            L = (SHORT)( ( (int)f[0] - 128 ) << 8 );
+            R = ( inCh >= 2 ) ? (SHORT)( ( (int)f[1] - 128 ) << 8 ) : L;
+        } else {                               /* signed 16-bit little-endian */
+            L = (SHORT)( f[0] | ( f[1] << 8 ) );
+            R = ( inCh >= 2 ) ? (SHORT)( f[2] | ( f[3] << 8 ) ) : L;
+        }
+        out[oi++] = L; out[oi++] = R;
+        if( oi >= 512 * 2 ) { drain_dsp( in, (UCHAR *)out, oi * 2 ); oi = 0; }
+        phase += step;
+    }
+    if( oi ) drain_dsp( in, (UCHAR *)out, oi * 2 );
+    /* carry the fractional overhang into the next buffer */
+    in->phase = ( phase >= ( nIn << 16 ) ) ? ( phase - ( nIn << 16 ) ) : 0;
+}
+
 static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
 {
     PDDCMDCOMMON c = (PDDCMDCOMMON)pReq;
@@ -329,6 +396,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
         r->ulBufSize      = 8192L;
         r->ulNumBufs      = 4L;
         in->streamTime = 0;
+        in->phase      = 0;    /* fresh resample phase for this stream */
         vlog( "DDCMD_REG", r->ulBytesPerUnit, r->mmtimePerUnit );
         return VSDERR_SUCCESS;
     }
@@ -338,23 +406,17 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
     case DDCMD_WRITE: {
         PDDCMDREADWRITE w = (PDDCMDREADWRITE)pReq;
         MSG_REPORTINT   m;
-        ULONG off = 0, got, spins = 0;
+        ULONG off = 0;
         ULONG bytes = w->ulBufferSize;
         UCHAR *p = (UCHAR *)( w->pProcessLin ? w->pProcessLin : w->pBuffer );
 
-        /* Drain the whole buffer into the DSP ring. DosWrite returns the bytes
-           the ring accepted; a short write means "ring full", so yield and
-           retry - the ring is paced by the CDDAC read pointer, so this throttles
-           us to playback rate. Bounded spin guard so a dead ring can't wedge
-           the SSM thread forever. */
+        /* Convert (if needed) and drain the whole buffer into the DSP ring; the
+           ring's CDDAC pacing throttles write_pcm to playback rate. We always
+           consume the whole SSM buffer, so report the full input size back. */
         if( in->active && !in->opened ) dev_open( in );  /* lazy boot on 1st data */
         if( in->opened && p && bytes ) {
-            while( off < bytes && spins < 4000 ) {
-                got = 0;
-                if( DosWrite( in->hdev, p + off, bytes - off, &got ) ) break;
-                if( got ) { off += got; spins = 0; }
-                else      { DosSleep( 5 ); spins++; }
-            }
+            write_pcm( in, p, bytes );
+            off = bytes;
         }
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
