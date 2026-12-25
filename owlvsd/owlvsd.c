@@ -65,7 +65,12 @@ typedef struct {
    anything else (every system sound is 11.025 kHz/8-bit/mono) must be converted
    before it hits OWLMW$ or it plays as garbage. */
 #define OWL_DSP_RATE  44100L
-#define OWL_FIFO_SIZE ( 512L * 1024L )   /* ~3 s of 44.1/16/2 cushion (power of 2) */
+/* A *cushion*, not a deep buffer: ~0.37 s at 44.1/16/2. Big enough to ride out the
+   SSM's inter-buffer round-trip (the small DSP ring alone, ~0.07 s, underran and
+   thrashed), small enough that the producer blocks draining through it - so
+   DDCMD_WRITE completion stays ~in step with real playback (no early teardown) and
+   stop/close is responsive (no multi-second backlog draining as a long tone). */
+#define OWL_FIFO_SIZE ( 64L * 1024L )    /* power of 2 */
 
 static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
