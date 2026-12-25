@@ -91,7 +91,8 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
     /* the port-protocol calls carry the I/O base in parm; the DMA calls use a
        different parm layout (MWDD_DMAXFER) and must not be read as MWDD_XFER */
     if( x && rp->function != MWDD_DMAINFO
-          && rp->function != MWDD_DMAWRITE && rp->function != MWDD_DMAREAD )
+          && rp->function != MWDD_DMAWRITE && rp->function != MWDD_DMAREAD
+          && rp->function != MWDD_DMACASCADE )
         mw_base = x->base;
     switch( rp->function ) {
     case MWDD_PROBE: {
@@ -123,6 +124,7 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         MWDD_DMAXFER __far *dx = (MWDD_DMAXFER __far *)rp->parm;
         dma_read( dx->off, (UCHAR __far *)rp->data, dx->len );
         break; }
+    case MWDD_DMACASCADE: dma_cascade(); break;
     case MWDD_RESET: hw_reset_halted(); break;
     case MWDD_START: hw_start(); break;
     default: rp->header.status |= RPERR_COMMAND;

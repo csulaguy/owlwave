@@ -23,4 +23,6 @@ int dma_init( void );      /* INIT context only: AllocPhys + verify < 16 MB */
 USHORT dma_write( ULONG off, UCHAR __far *src, USHORT len );
 USHORT dma_read ( ULONG off, UCHAR __far *dst, USHORT len );
 
+void dma_cascade( void );  /* put ISA DMA2 ch4 in cascade mode for DSP bus-master */
+
 #endif

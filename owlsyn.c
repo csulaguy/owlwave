@@ -24,7 +24,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <math.h>
 #include "mwhwdd.h"     /* driver does the ports at ring 0 */
+
+/* DMA-buffer ioctls (see dd/mwdd.h) - not wrapped in mwhwdd.h */
+#define MWDD_DMAINFO    0x0b
+#define MWDD_DMAWRITE   0x0c
+#define MWDD_DMACASCADE 0x0e
+#pragma pack(1)
+struct dmainfo { unsigned long phys, size; unsigned short rc; };
+struct dmaxfer { unsigned long off; unsigned short len; };
+#pragma pack()
+
+static int dma_info(unsigned long *phys, unsigned long *size)
+{
+	struct dmainfo di;
+	if (mwdd_open()) return -1;
+	if (DosDevIOCtl(&di, (PVOID)0, MWDD_DMAINFO, MWDD_CAT, mwdd_h)) return -1;
+	*phys = di.phys; *size = di.size; return (int)di.rc;
+}
+static void dma_put(unsigned long off, void __far *src, unsigned short len)
+{
+	struct dmaxfer dx; dx.off = off; dx.len = len;
+	DosDevIOCtl(src, &dx, MWDD_DMAWRITE, MWDD_CAT, mwdd_h);
+}
+static void dma_cascade(void)
+{
+	DosDevIOCtl((PVOID)0, (PVOID)0, MWDD_DMACASCADE, MWDD_CAT, mwdd_h);
+}
 
 #define MAXSYM 700
 static char __far *symname[MAXSYM];
@@ -247,25 +274,95 @@ static int boot(const char *img)
 	return 0;
 }
 
+/* Play one test note: a simple looped waveform through voice 0.  Proves the
+   whole synth path (ISA bus-master sample fetch -> SYN22K mix -> SBUF -> codec).
+   PFT pool fills words [0, 2048); sample data lives after it.  VCB layout is
+   IBM's (see syneng.h / docs/MIDI.md): 15 words from VCB+2. */
+#define PFTW 2048UL          /* PFT pool, words */
+#define NSAMP 512            /* signed-8bit samples in the source = 256 words */
+static int play_note(int periods, int hold_ms)
+{
+	unsigned long phys, bsize, vcb0, dbuf, glob, pftphys, dataphys;
+	static unsigned char samp[NSAMP];
+	unsigned short b[15], pft[3];
+	int i, rc;
+
+	rc = dma_info(&phys, &bsize);
+	if (rc != 0 || !phys) { printf("DMA buffer not usable (rc=%d phys=%08lx)\n", rc, phys); return 1; }
+	if (verbose) printf("DMA buffer phys=%08lx size=%lu\n", phys, bsize);
+
+	dma_cascade();   /* let the DSP bus-master the ISA bus for sample fetch */
+
+	/* source waveform: `periods` sine cycles across NSAMP signed-8bit samples
+	   -> pitch-0 (22050 Hz) fundamental = periods*22050/NSAMP Hz */
+	for (i = 0; i < NSAMP; i++) {
+		long v = (long)(100.0 * sin(2.0 * 3.14159265358979 * periods * i / NSAMP));
+		if (v > 127) v = 127; if (v < -128) v = -128;
+		samp[i] = (unsigned char)(v & 0xff);
+	}
+	dataphys = phys + 2 * PFTW;
+	dma_put(2 * PFTW, samp, NSAMP);            /* samples after the PFT pool */
+
+	pft[0] = (unsigned short)(dataphys & 0xffff);
+	pft[1] = (unsigned short)(dataphys >> 16);
+	pft[2] = NSAMP / 2;                        /* 256 words, one page, one entry */
+	dma_put(0, pft, 6);                        /* PFT entry 0 at buffer start */
+	pftphys = phys;
+
+	vcb0 = sym("RES.VCB0"); dbuf = sym("RES.DBUF"); glob = sym("SYN22K.GLOBAL");
+	memset(b, 0, sizeof b);
+	b[0]  = 0x6000;                            /* +1 level (log) */
+	b[2]  = 0x100;                             /* +3 release rate */
+	b[3]  = 0x4000;                            /* +4 pan centre */
+	b[4]  = 0;                                 /* +5 pitch: play at source rate */
+	b[7]  = pft[0]; b[8] = pft[1];             /* +8/+9 PFT phys */
+	b[9]  = 1;                                 /* +0xA total PFT entries */
+	b[10] = pft[0]; b[11] = pft[1];            /* +0xB/+0xC loop PFT phys (loopent=0) */
+	b[12] = 1;                                 /* +0xD loop entries */
+	b[13] = 0x1c;                              /* +0xE command: voice on */
+	b[14] = (unsigned short)((dbuf / 2) | 0x8000); /* +0xF per-voice DMA scratch */
+	mw_dwrite(base, (unsigned short)((vcb0 + 2) / 2), b, 15);
+	dwr(glob + 0xa, 1);                        /* kick: "VCBs changed" */
+
+	printf("note on: %ld Hz looped, voice 0.  ERRIDENT=%04x\n",
+	       (long)periods * 22050L / NSAMP, drd(sym("ERRIDENT")));
+	if (hold_ms) {
+		msleep(hold_ms);
+		dwr(vcb0 + 0x1c, 0);               /* +0xE=0: hard stop voice 0 */
+		dwr(glob + 0xa, 1);
+		printf("note off (ERRIDENT=%04x)\n", drd(sym("ERRIDENT")));
+	} else {
+		printf("(left ringing - rerun owlsyn or reboot to stop)\n");
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *img = "C:\\OWLWAVE\\SYNI.IMG";
 	const char *syf = "C:\\OWLWAVE\\SYNI.SYM";
+	int note = 1, periods = 10, hold = 3000;
 	int i;
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "/base") && i + 1 < argc) base = (unsigned short)strtoul(argv[++i], 0, 16);
 		else if (!strcmp(argv[i], "/img") && i + 1 < argc) img = argv[++i];
 		else if (!strcmp(argv[i], "/sym") && i + 1 < argc) syf = argv[++i];
 		else if (!strcmp(argv[i], "/nv") && i + 1 < argc) nvoices = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "/boot")) note = 0;              /* boot only, no note */
+		else if (!strcmp(argv[i], "/hz") && i + 1 < argc) periods = (int)((long)atoi(argv[++i]) * NSAMP / 22050);
+		else if (!strcmp(argv[i], "/hold") && i + 1 < argc) hold = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "/ring")) hold = 0;              /* leave the note ringing */
 		else if (!strcmp(argv[i], "/q")) verbose = 0;
-		else { fprintf(stderr, "usage: owlsyn [/base 4e30] [/img F] [/sym F] [/nv N] [/q]\n"); return 2; }
+		else { fprintf(stderr, "usage: owlsyn [/base 4e30] [/img F] [/sym F] [/nv N] [/boot] [/hz N] [/hold MS] [/ring] [/q]\n"); return 2; }
 	}
+	if (periods < 1) periods = 1;
 	if (mw_ctrl(base) == 0xffff) { fprintf(stderr, "cannot open OWLMW$ (is OWLMWDD.SYS loaded?)\n"); return 1; }
 	if (verbose) printf("DSP cfg[2]=%04x\n", mw_cfg_read(base, 2));
 	if (load_syms(syf)) return 1;
 	if (verbose) printf("owlsyn: %d symbols, booting %s\n", nsym, img);
 	if (boot(img)) { printf("synth bring-up FAILED\n"); return 1; }
 	printf("SYN22K up: %d-voice wavetable synth running (SBUF->vGPC->CDDAC000->codec).\n", nvoices);
-	printf("(v1 boot test - no notes yet; next: ISA-DMA cascade + sample + VCB)\n");
+	if (note) return play_note(periods, hold);
+	printf("(boot only - no note; run without /boot to play a test tone)\n");
 	return 0;
 }

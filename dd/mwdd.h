@@ -33,6 +33,7 @@
 #define MWDD_DMAINFO 0x0b   /* data <- MWDD_DMAINFO_T: synth DMA buffer phys+size */
 #define MWDD_DMAWRITE 0x0c  /* parm -> MWDD_DMAXFER, data -> len bytes into the buffer */
 #define MWDD_DMAREAD  0x0d  /* parm -> MWDD_DMAXFER, data <- len bytes from the buffer */
+#define MWDD_DMACASCADE 0x0e /* put ISA DMA2 ch4 in cascade mode (no parm/data) */
 
 #pragma pack(__push,1);
 typedef struct { USHORT ctrl; USHORT chipid; USHORT base; } MWDD_PROBEINFO;

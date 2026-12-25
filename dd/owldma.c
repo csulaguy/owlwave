@@ -80,3 +80,19 @@ USHORT dma_read( ULONG off, UCHAR __far *dst, USHORT len )
     for( i = 0; i < len; i++ ) dst[i] = s[i];
     return len;
 }
+
+/* Byte OUT to an ISA port (the DMA controller registers are byte-wide; the
+   DSP-port code uses word OUT, which would clobber the neighbouring register). */
+static void outb( USHORT port, UCHAR val );
+#pragma aux outb = "out dx,al" __parm [__dx] [__al] __modify [];
+
+/* Put the 2nd 8237's channel 4 (cascade for channels 4-7) into cascade mode so
+   the DSP can bus-master the ISA bus for sample fetches.  Mask the channel,
+   set cascade mode (0xc0) on channel 0 of the 2nd controller (= channel 4),
+   then unmask.  Ports: 0xd4 = DMA2 single-mask, 0xd6 = DMA2 mode. */
+void dma_cascade( void )
+{
+    outb( 0xd4, 0x07 );   /* mask channel (bit2=1), channel 3-of-DMA2 selector */
+    outb( 0xd6, 0xc3 );   /* mode: cascade (0xc0) | channel 3 */
+    outb( 0xd4, 0x03 );   /* unmask channel */
+}
