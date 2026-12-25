@@ -20,6 +20,8 @@
 #define INCL_DOSDEVIOCTL
 #define INCL_DOSMEMMGR
 #define INCL_DOSMODULEMGR
+#define INCL_DOSSEMAPHORES
+#define INCL_DOSDATETIME
 #include <os2.h>
 #include "owlvsd.h"
 
@@ -48,15 +50,20 @@ typedef struct {
     ULONG   streamTime;    /* ms played, for DDCMD_STATUS */
     ULONG   devtype;       /* VSD_DEVTYPE_* from VSD_OPEN ulCategory */
     ULONG   phase;         /* 16.16 resample accumulator, carried across buffers */
-    /* Background drain: a dedicated thread drains a large host FIFO into the small
-       (~24 KB) DSP ring, so DDCMD_WRITE can return at once and the SSM keeps feeding
-       us. This decouples SSM delivery from ring pacing - without it, continuous
-       audio underruns the ring between buffers and thrashes. */
+    /* Background drain: a dedicated thread, woken every ~1 tick by a repeating
+       DosStartTimer event sem, tops up the small (~0.07 s) DSP ring from a host FIFO.
+       DDCMD_WRITE just converts + appends to the FIFO and returns, so the SSM keeps
+       feeding us. The thread BLOCKS on the timer sem between ticks (zero CPU), so it
+       never starves the converter the way an earlier spin/time-critical poll did; the
+       timer clock - not DosSleep jitter - is what reliably keeps the tiny ring from
+       underrunning (and thrashing) on this single-CPU box. */
     UCHAR  *fifo;          /* host PCM FIFO (already native 44.1/16/2), 0 if none */
     ULONG   fifoSize;      /* power of two */
     volatile ULONG fHead;  /* producer (DDCMD_WRITE) write offset */
     volatile ULONG fTail;  /* consumer (drain thread) read offset */
     TID     tid;           /* drain thread, 0 if none */
+    HEV     hev;           /* event sem the timer posts / the drain thread waits on */
+    HTIMER  htim;          /* repeating ~1-tick timer that posts hev, 0 if none */
     volatile int run;      /* drain thread runs while 1 */
     volatile int eos;      /* set at end-of-stream: flush silence when FIFO empties */
 } OWLINST;
@@ -65,12 +72,11 @@ typedef struct {
    anything else (every system sound is 11.025 kHz/8-bit/mono) must be converted
    before it hits OWLMW$ or it plays as garbage. */
 #define OWL_DSP_RATE  44100L
-/* A *cushion*, not a deep buffer: ~0.37 s at 44.1/16/2. Big enough to ride out the
-   SSM's inter-buffer round-trip (the small DSP ring alone, ~0.07 s, underran and
-   thrashed), small enough that the producer blocks draining through it - so
-   DDCMD_WRITE completion stays ~in step with real playback (no early teardown) and
-   stop/close is responsive (no multi-second backlog draining as a long tone). */
-#define OWL_FIFO_SIZE ( 64L * 1024L )    /* power of 2 */
+/* A *cushion*, not a deep buffer: ~0.18 s at 44.1/16/2. Enough slack for the producer
+   to ride a few timer ticks of scheduling jitter, small enough that DDCMD_WRITE
+   completion stays close to real playback - so the MCD does not tear the stream down
+   early and stop/close is responsive (no seconds of backlog draining as a long tone). */
+#define OWL_FIFO_SIZE ( 32L * 1024L )    /* power of 2 */
 
 static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
@@ -177,19 +183,28 @@ static ULONG dev_open( OWLINST *in )
                  OPEN_ACCESS_READWRITE | OPEN_SHARE_DENYNONE, 0L ) )
         return VSDERR_NO_DEVICE_DRIVER;
     in->opened = 1;
-    /* Bring up the host FIFO + drain thread. If either fails, write_pcm falls back
-       to draining inline (fine for short sounds). */
+    /* Bring up the host FIFO + timer-paced drain thread. If any step fails, write_pcm
+       falls back to draining inline on the SSM thread (fine for short sounds). */
     in->fifoSize = OWL_FIFO_SIZE;
     in->fHead = in->fTail = 0;
-    in->eos = 0;
+    in->eos = 0; in->hev = 0; in->htim = 0; in->tid = 0;
     if( DosAllocMem( (PPVOID)&in->fifo, in->fifoSize,
                      PAG_COMMIT | PAG_READ | PAG_WRITE ) )
         in->fifo = 0;
     if( in->fifo ) {
         in->run = 1;
-        if( DosCreateThread( &in->tid, (PFNTHREAD)owl_drain_thread,
-                             (ULONG)in, 2 /*STACK_COMMITTED*/, 0x8000L ) ) {
-            in->run = 0; in->tid = 0;          /* no thread: inline-drain fallback */
+        if( DosCreateEventSem( 0, &in->hev, 0, FALSE ) )
+            in->hev = 0;
+        if( in->hev && DosStartTimer( 16L, (HSEM)in->hev, &in->htim ) )
+            in->htim = 0;
+        if( in->hev && in->htim &&
+            DosCreateThread( &in->tid, (PFNTHREAD)owl_drain_thread,
+                             (ULONG)in, 2 /*STACK_COMMITTED*/, 0x8000L ) == 0 ) {
+            /* feeder up: FIFO + repeating timer + thread */
+        } else {
+            in->tid = 0; in->run = 0;          /* inline-drain fallback */
+            if( in->htim ) { DosStopTimer( in->htim ); in->htim = 0; }
+            if( in->hev )  { DosCloseEventSem( in->hev ); in->hev = 0; }
         }
     }
     return VSDERR_SUCCESS;
@@ -210,15 +225,18 @@ static void dev_close( OWLINST *in )
            graceful owl_dsp_stop() - the exact opposite of a clean stop. */
 
         /* Drain-thread shutdown: let it empty the FIFO and flush its silence tail,
-           then stop and join it before we free the FIFO and close the device. */
+           then stop the timer, wake it, and join it before we free and close. */
         if( in->tid ) {
             ULONG i;
             in->eos = 1;
-            for( i = 0; i < 2000 && fifo_used( in ) > 0; i++ ) DosSleep( 5 );
+            for( i = 0; i < 200 && fifo_used( in ) > 0; i++ ) DosSleep( 5 );
             in->run = 0;
+            if( in->hev ) DosPostEventSem( in->hev );   /* wake it to see run=0 */
             DosWaitThread( &in->tid, 0 /*DCWW_WAIT*/ );
             in->tid = 0;
         }
+        if( in->htim ) { DosStopTimer( in->htim ); in->htim = 0; }
+        if( in->hev )  { DosCloseEventSem( in->hev ); in->hev = 0; }
         if( in->fifo ) { DosFreeMem( in->fifo ); in->fifo = 0; }
 
         DosClose( in->hdev );
@@ -422,35 +440,34 @@ static void flush_silence( OWLINST *in )
     for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );   /* ~32 KB */
 }
 
-/* Drain thread: continuously move FIFO bytes into the DSP ring at playback pace, so
-   SSM round-trips between buffers never starve the small (~24 KB) ring. On
-   end-of-stream (in->eos with the FIFO empty) it flushes silence once. Exits when
-   in->run clears. Single consumer of fTail. */
+/* Drain thread: woken every ~1 tick by the DosStartTimer event sem, it tops up the
+   DSP ring from the FIFO until the ring is full, then blocks on the sem again (zero
+   CPU). The timer clock - not a spin or DosSleep jitter - paces the feed, so the
+   ~0.07 s ring stays topped up while the converter still gets the CPU. On end-of-
+   stream (in->eos, FIFO empty) it flushes a silence tail once. Single consumer of
+   fTail. Exits when in->run clears (dev_close posts the sem to wake it). */
 static void APIENTRY owl_drain_thread( ULONG arg )
 {
     OWLINST *in = (OWLINST *)arg;
-    /* Time-critical: on a 75 MHz box this feeder must preempt the converter/SSM to
-       keep the tiny DSP ring topped up, or it underruns and thrashes. It yields
-       constantly (DosSleep when the ring is full or the FIFO empty), so a high
-       priority starves nothing. */
+    /* Time-critical is safe here: a brief ring top-up per tick, then it blocks on the
+       timer sem - it preempts nothing for long. */
     DosSetPriority( PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0 );
     while( in->run ) {
-        ULONG used = fifo_used( in );
-        if( used ) {
-            ULONG toEnd = in->fifoSize - in->fTail;
-            ULONG c = ( used < toEnd ) ? used : toEnd;
-            ULONG got = 0;
-            if( DosWrite( in->hdev, in->fifo + in->fTail, c, &got ) )
-                DosSleep( 5 );                                 /* write error */
-            else if( got )
-                in->fTail = ( in->fTail + got ) & ( in->fifoSize - 1 );
-            else
-                DosSleep( 5 );                                 /* DSP ring full */
-        } else if( in->eos ) {
-            flush_silence( in );
-            in->eos = 0;
-        } else {
-            DosSleep( 2 );                                     /* FIFO empty */
+        ULONG post;
+        DosWaitEventSem( in->hev, 100 );       /* next tick (100 ms backstop) */
+        DosResetEventSem( in->hev, &post );
+        for( ;; ) {                            /* top the ring up, then wait again */
+            ULONG used = fifo_used( in );
+            ULONG toEnd, c, got = 0;
+            if( !used ) {
+                if( in->eos ) { flush_silence( in ); in->eos = 0; }
+                break;                         /* FIFO empty */
+            }
+            toEnd = in->fifoSize - in->fTail;
+            c = ( used < toEnd ) ? used : toEnd;
+            if( DosWrite( in->hdev, in->fifo + in->fTail, c, &got ) ) break;
+            if( !got ) break;                  /* DSP ring full: wait for next tick */
+            in->fTail = ( in->fTail + got ) & ( in->fifoSize - 1 );
         }
     }
 }
