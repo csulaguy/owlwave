@@ -568,7 +568,14 @@ int main(int argc, char **argv)
 	if (verbose) printf("DSP cfg[2]=%04x\n", mw_cfg_read(base, 2));
 	if (load_syms(syf)) return 1;
 	if (verbose) printf("owlsyn: %d symbols, booting %s\n", nsym, img);
-	if (boot(img)) { printf("synth bring-up FAILED\n"); return 1; }
+	{	/* the DSP bring-up is flaky after repeated resets; retry like syn21.sh */
+		int tries;
+		for (tries = 0; tries < 5; tries++) {
+			if (!boot(img)) break;
+			if (tries < 4) { printf("  bring-up failed, retrying (%d)...\n", tries + 1); msleep(300); }
+		}
+		if (tries == 5) { printf("synth bring-up FAILED after 5 tries\n"); return 1; }
+	}
 	printf("SYN22K up: %d-voice wavetable synth running (SBUF->vGPC->CDDAC000->codec).\n", nvoices);
 	if (mid) return play_mid(mid);
 	if (song) return play_song();
