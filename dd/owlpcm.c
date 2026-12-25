@@ -67,6 +67,24 @@ void owl_pcm_silence( void )
     g_w = 0;
 }
 
+/* After zeroing the ring, wait for the free-running CDDAC to read through a whole
+   ring's worth (the read ptr advances monotonically, so look for >= g_ringsz of
+   advance) before the caller unlinks the playback task.  Otherwise the task is
+   orphaned while the DAC still holds its last non-zero sample and the codec drones a
+   continuous tone until the next full DSP (re)start.  Bounded so a dead DSP (DPTR not
+   advancing) can't wedge RP_CLOSE. */
+void owl_pcm_drain( void )
+{
+    USHORT start, cur;
+    unsigned long spins = 0;
+    if( !g_up ) return;
+    start = hw_drd( (USHORT)( g_vgpc + 4 ) );        /* CDDAC000 read pointer (DPTR) */
+    while( spins++ < 200000UL ) {
+        cur = hw_drd( (USHORT)( g_vgpc + 4 ) );
+        if( (USHORT)( cur - start ) >= g_ringsz ) break;   /* whole ring consumed */
+    }
+}
+
 /* output is going away (close): stop accepting PCM until the next boot */
 void owl_pcm_shutdown( void )
 {

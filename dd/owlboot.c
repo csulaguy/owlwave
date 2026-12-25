@@ -211,6 +211,8 @@ void owl_dsp_stop( void )
 {
     USHORT fmcd = (USHORT)SYM_RES_FM_CDDAC, tcb = (USHORT)SYM_TASK_CDDAC000_TCB;
     owl_pcm_silence();                                   /* zero the ring */
+    owl_pcm_drain();          /* let the DAC read the zeros out before we unlink, or
+                                 it drones its last sample until the next DSP start */
     owl_pcm_shutdown();                                  /* stop taking PCM */
     hw_dwr( (USHORT)( fmcd + 0x18 ), hw_drd( (USHORT)( tcb + 0x0c ) ) );
 }
