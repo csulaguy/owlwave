@@ -440,6 +440,23 @@ static void flush_silence( OWLINST *in )
     for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );   /* ~32 KB */
 }
 
+/* At end-of-stream, append a silent tail straight into the FIFO (behind the real
+   data) so the drain thread plays real -> silence with NO gap, whatever the tick
+   timing. This is what actually kills the tail thrash: the MCD reports the last
+   buffer done at once and tears the stream down while audio is still queued, and in
+   the moment the real data runs out the ~0.07 s ring would otherwise loop its tail
+   until close. Enough zeros to overrun the ring a few times over. */
+static void pad_silence( OWLINST *in, ULONG nbytes )
+{
+    UCHAR z[2048];
+    owl_memset( z, 0, sizeof z );
+    while( nbytes ) {
+        ULONG c = nbytes < sizeof z ? nbytes : sizeof z;
+        sink_pcm( in, z, c );
+        nbytes -= c;
+    }
+}
+
 /* Drain thread: woken every ~1 tick by the DosStartTimer event sem, it tops up the
    DSP ring from the FIFO until the ring is full, then blocks on the sem again (zero
    CPU). The timer clock - not a spin or DosSleep jitter - paces the feed, so the
@@ -569,10 +586,10 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
             write_pcm( in, p, bytes );
             off = bytes;
         }
-        /* End-of-stream: tell the drain thread to flush a silence tail once the FIFO
-           empties, so the free-running CDDAC reads zeros (not stale looped samples =
-           thrash) until RP_CLOSE stops it. */
-        if( in->opened && w->fEOS ) in->eos = 1;
+        /* End-of-stream: append a silent tail right behind the real data so the ring
+           transitions real -> silence seamlessly (no underrun loop/thrash at the
+           tail), then flag eos as a backstop flush once the FIFO empties. */
+        if( in->opened && w->fEOS ) { pad_silence( in, 24L * 1024L ); in->eos = 1; }
         vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
