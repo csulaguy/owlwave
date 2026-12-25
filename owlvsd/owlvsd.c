@@ -418,6 +418,16 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
             write_pcm( in, p, bytes );
             off = bytes;
         }
+        /* End-of-stream: the CDDAC ring free-runs, so after the last real data it
+           would loop stale samples (audible thrash) until RP_CLOSE stops it. Push
+           a ring's worth of silence so it reads zeros in that gap instead. */
+        if( in->opened && w->fEOS ) {
+            UCHAR z[2048];
+            int k;
+            owl_memset( z, 0, sizeof z );
+            for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );  /* ~32 KB */
+        }
+        vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
                               / ( in->rate * in->chan * ( in->bits / 8 ) );
