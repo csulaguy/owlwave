@@ -1,0 +1,13 @@
+# build output
+out/
+*.obj
+*.o
+*.o32
+*.map
+*.sym
+*.err
+*.lst
+
+# editor/OS cruft
+*~
+.DS_Store
