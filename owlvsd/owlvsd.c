@@ -48,18 +48,39 @@ typedef struct {
     ULONG   streamTime;    /* ms played, for DDCMD_STATUS */
     ULONG   devtype;       /* VSD_DEVTYPE_* from VSD_OPEN ulCategory */
     ULONG   phase;         /* 16.16 resample accumulator, carried across buffers */
+    /* Background drain: a dedicated thread drains a large host FIFO into the small
+       (~24 KB) DSP ring, so DDCMD_WRITE can return at once and the SSM keeps feeding
+       us. This decouples SSM delivery from ring pacing - without it, continuous
+       audio underruns the ring between buffers and thrashes. */
+    UCHAR  *fifo;          /* host PCM FIFO (already native 44.1/16/2), 0 if none */
+    ULONG   fifoSize;      /* power of two */
+    volatile ULONG fHead;  /* producer (DDCMD_WRITE) write offset */
+    volatile ULONG fTail;  /* consumer (drain thread) read offset */
+    TID     tid;           /* drain thread, 0 if none */
+    volatile int run;      /* drain thread runs while 1 */
+    volatile int eos;      /* set at end-of-stream: flush silence when FIFO empties */
 } OWLINST;
 
 /* The DSP ring is hardwired to 44.1 kHz / 16-bit / stereo (see dd/owlpcm.c), so
    anything else (every system sound is 11.025 kHz/8-bit/mono) must be converted
    before it hits OWLMW$ or it plays as garbage. */
 #define OWL_DSP_RATE  44100L
+#define OWL_FIFO_SIZE ( 512L * 1024L )   /* ~3 s of 44.1/16/2 cushion (power of 2) */
+
+static void APIENTRY owl_drain_thread( ULONG arg );
+static ULONG fifo_used( OWLINST *in );
 
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
 {
     UCHAR *b = (UCHAR *)p;
     while( n-- ) *b++ = (UCHAR)v;
+}
+
+static void owl_memcpy( void *d, const void *s, ULONG n )
+{
+    UCHAR *db = (UCHAR *)d; const UCHAR *sb = (const UCHAR *)s;
+    while( n-- ) *db++ = *sb++;
 }
 
 /* append "tag hhhhhhhh hhhhhhhh\n" to C:\OWLWAVE\OWLVSD.LOG (best-effort) */
@@ -151,6 +172,21 @@ static ULONG dev_open( OWLINST *in )
                  OPEN_ACCESS_READWRITE | OPEN_SHARE_DENYNONE, 0L ) )
         return VSDERR_NO_DEVICE_DRIVER;
     in->opened = 1;
+    /* Bring up the host FIFO + drain thread. If either fails, write_pcm falls back
+       to draining inline (fine for short sounds). */
+    in->fifoSize = OWL_FIFO_SIZE;
+    in->fHead = in->fTail = 0;
+    in->eos = 0;
+    if( DosAllocMem( (PPVOID)&in->fifo, in->fifoSize,
+                     PAG_COMMIT | PAG_READ | PAG_WRITE ) )
+        in->fifo = 0;
+    if( in->fifo ) {
+        in->run = 1;
+        if( DosCreateThread( &in->tid, (PFNTHREAD)owl_drain_thread,
+                             (ULONG)in, 2 /*STACK_COMMITTED*/, 0x8000L ) ) {
+            in->run = 0; in->tid = 0;          /* no thread: inline-drain fallback */
+        }
+    }
     return VSDERR_SUCCESS;
 }
 
@@ -167,6 +203,19 @@ static void dev_close( OWLINST *in )
            leaves the codec screaming a sustained tone and (b) sets
            owl_bootrc=OWLB_NOSTART, which makes the following RP_CLOSE *skip* the
            graceful owl_dsp_stop() - the exact opposite of a clean stop. */
+
+        /* Drain-thread shutdown: let it empty the FIFO and flush its silence tail,
+           then stop and join it before we free the FIFO and close the device. */
+        if( in->tid ) {
+            ULONG i;
+            in->eos = 1;
+            for( i = 0; i < 2000 && fifo_used( in ) > 0; i++ ) DosSleep( 5 );
+            in->run = 0;
+            DosWaitThread( &in->tid, 0 /*DCWW_WAIT*/ );
+            in->tid = 0;
+        }
+        if( in->fifo ) { DosFreeMem( in->fifo ); in->fifo = 0; }
+
         DosClose( in->hdev );
         in->opened = 0; in->hdev = 0;
     }
@@ -323,6 +372,79 @@ static ULONG drain_dsp( OWLINST *in, UCHAR *buf, ULONG n )
     return off;
 }
 
+/* --- host FIFO: single producer (DDCMD_WRITE), single consumer (drain thread) --- */
+static ULONG fifo_used( OWLINST *in )
+{
+    return ( in->fHead - in->fTail ) & ( in->fifoSize - 1 );
+}
+
+/* Append n bytes of native PCM to the FIFO, yielding while it is full. */
+static void fifo_append( OWLINST *in, UCHAR *buf, ULONG n )
+{
+    ULONG mask = in->fifoSize - 1;
+    while( n ) {
+        ULONG used  = ( in->fHead - in->fTail ) & mask;
+        ULONG freeb = in->fifoSize - 1 - used;
+        ULONG c, toEnd;
+        if( !freeb ) {                       /* full: let the drain thread catch up */
+            if( !in->run ) return;
+            DosSleep( 5 );
+            continue;
+        }
+        c = ( n < freeb ) ? n : freeb;
+        toEnd = in->fifoSize - in->fHead;
+        if( c > toEnd ) c = toEnd;
+        owl_memcpy( in->fifo + in->fHead, buf, c );
+        in->fHead = ( in->fHead + c ) & mask;
+        buf += c; n -= c;
+    }
+}
+
+/* Route converted PCM: into the FIFO if the drain thread is up, else inline. */
+static void sink_pcm( OWLINST *in, UCHAR *buf, ULONG n )
+{
+    if( in->tid && in->fifo ) fifo_append( in, buf, n );
+    else                      drain_dsp( in, buf, n );
+}
+
+/* Push a ring's worth of silence so the free-running CDDAC reads zeros (not stale
+   looped samples) once real data ends. */
+static void flush_silence( OWLINST *in )
+{
+    UCHAR z[2048];
+    int k;
+    owl_memset( z, 0, sizeof z );
+    for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );   /* ~32 KB */
+}
+
+/* Drain thread: continuously move FIFO bytes into the DSP ring at playback pace, so
+   SSM round-trips between buffers never starve the small (~24 KB) ring. On
+   end-of-stream (in->eos with the FIFO empty) it flushes silence once. Exits when
+   in->run clears. Single consumer of fTail. */
+static void APIENTRY owl_drain_thread( ULONG arg )
+{
+    OWLINST *in = (OWLINST *)arg;
+    while( in->run ) {
+        ULONG used = fifo_used( in );
+        if( used ) {
+            ULONG toEnd = in->fifoSize - in->fTail;
+            ULONG c = ( used < toEnd ) ? used : toEnd;
+            ULONG got = 0;
+            if( DosWrite( in->hdev, in->fifo + in->fTail, c, &got ) )
+                DosSleep( 5 );                                 /* write error */
+            else if( got )
+                in->fTail = ( in->fTail + got ) & ( in->fifoSize - 1 );
+            else
+                DosSleep( 5 );                                 /* DSP ring full */
+        } else if( in->eos ) {
+            flush_silence( in );
+            in->eos = 0;
+        } else {
+            DosSleep( 2 );                                     /* FIFO empty */
+        }
+    }
+}
+
 /* Convert one buffer from the instance's negotiated format to the DSP's native
    44.1 kHz / 16-bit / stereo and drain it. Nearest-neighbour resample via a 16.16
    phase accumulator carried across buffers (in->phase) for continuity; 8-bit
@@ -342,7 +464,7 @@ static void write_pcm( OWLINST *in, UCHAR *p, ULONG bytes )
     if( !inFrame ) inFrame = 4;
 
     if( inRate == OWL_DSP_RATE && inBps == 16 && inCh == 2 ) {
-        drain_dsp( in, p, bytes );     /* already native - no conversion */
+        sink_pcm( in, p, bytes );      /* already native - no conversion */
         return;
     }
 
@@ -361,10 +483,10 @@ static void write_pcm( OWLINST *in, UCHAR *p, ULONG bytes )
             R = ( inCh >= 2 ) ? (SHORT)( f[2] | ( f[3] << 8 ) ) : L;
         }
         out[oi++] = L; out[oi++] = R;
-        if( oi >= 512 * 2 ) { drain_dsp( in, (UCHAR *)out, oi * 2 ); oi = 0; }
+        if( oi >= 512 * 2 ) { sink_pcm( in, (UCHAR *)out, oi * 2 ); oi = 0; }
         phase += step;
     }
-    if( oi ) drain_dsp( in, (UCHAR *)out, oi * 2 );
+    if( oi ) sink_pcm( in, (UCHAR *)out, oi * 2 );
     /* carry the fractional overhang into the next buffer */
     in->phase = ( phase >= ( nIn << 16 ) ) ? ( phase - ( nIn << 16 ) ) : 0;
 }
@@ -410,23 +532,20 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
         ULONG bytes = w->ulBufferSize;
         UCHAR *p = (UCHAR *)( w->pProcessLin ? w->pProcessLin : w->pBuffer );
 
-        /* Convert (if needed) and drain the whole buffer into the DSP ring; the
-           ring's CDDAC pacing throttles write_pcm to playback rate. We always
-           consume the whole SSM buffer, so report the full input size back. */
+        /* Convert (if needed) and hand the buffer to the FIFO; the drain thread
+           paces it into the DSP ring. fifo_append only blocks when the FIFO is near
+           full (~3 s buffered), so the SSM keeps feeding us and the small DSP ring
+           never underruns between buffers. We consume the whole SSM buffer, so
+           report the full input size back. */
         if( in->active && !in->opened ) dev_open( in );  /* lazy boot on 1st data */
         if( in->opened && p && bytes ) {
             write_pcm( in, p, bytes );
             off = bytes;
         }
-        /* End-of-stream: the CDDAC ring free-runs, so after the last real data it
-           would loop stale samples (audible thrash) until RP_CLOSE stops it. Push
-           a ring's worth of silence so it reads zeros in that gap instead. */
-        if( in->opened && w->fEOS ) {
-            UCHAR z[2048];
-            int k;
-            owl_memset( z, 0, sizeof z );
-            for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );  /* ~32 KB */
-        }
+        /* End-of-stream: tell the drain thread to flush a silence tail once the FIFO
+           empties, so the free-running CDDAC reads zeros (not stale looped samples =
+           thrash) until RP_CLOSE stops it. */
+        if( in->opened && w->fEOS ) in->eos = 1;
         vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
