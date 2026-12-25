@@ -203,18 +203,17 @@ int owl_boot_dsp( void )
     return boot_steps();
 }
 
-/* Stop output without tearing down the DSP: zero the ring, then unlink the
-   CDDAC000 playback task from the frame manager (reverse of the link boot_steps
-   made - our task sits at the head, with the old head saved in tcb+0x0c).  The
-   DSP OS, codec and ring stay up, so owl_dsp_start() resumes instantly. */
+/* Stop output without tearing down the DSP.  Zero the ring but LEAVE the CDDAC000
+   playback task linked in the frame manager: an always-linked task keeps clocking the
+   (now silent) ring into the DAC, so the codec stays quiet.  We used to unlink it
+   here, which orphaned the DAC - with nothing feeding it, it droned its last sample
+   until the next full DSP start (e.g. OwlAmp opening the device) relinked a task.  A
+   short sound that had already drained to silence unlinked clean, which hid the bug.
+   The DSP OS, codec and ring stay up, so owl_dsp_start() resumes instantly. */
 void owl_dsp_stop( void )
 {
-    USHORT fmcd = (USHORT)SYM_RES_FM_CDDAC, tcb = (USHORT)SYM_TASK_CDDAC000_TCB;
-    owl_pcm_silence();                                   /* zero the ring */
-    owl_pcm_drain();          /* let the DAC read the zeros out before we unlink, or
-                                 it drones its last sample until the next DSP start */
-    owl_pcm_shutdown();                                  /* stop taking PCM */
-    hw_dwr( (USHORT)( fmcd + 0x18 ), hw_drd( (USHORT)( tcb + 0x0c ) ) );
+    owl_pcm_silence();                                   /* zero the ring -> silence */
+    owl_pcm_shutdown();                                  /* stop taking PCM (host side) */
 }
 
 /* Is the DSP OS still actually running?  After an APM suspend/resume (or any
@@ -231,12 +230,17 @@ int owl_dsp_alive( void )
     return a != b;                                   /* running iff it advanced */
 }
 
-/* Re-link the playback task at the frame-manager head and re-arm streaming. */
+/* Re-arm streaming.  owl_dsp_stop() now leaves the CDDAC000 task linked, so normally
+   it is already at the frame-manager head and we only re-init the ring/volume.  Link
+   it only if it is not already there (idempotent - a blind re-link would point the
+   task's next at itself and wedge the frame-manager chain). */
 void owl_dsp_start( void )
 {
     USHORT fmcd = (USHORT)SYM_RES_FM_CDDAC, tcb = (USHORT)SYM_TASK_CDDAC000_TCB,
            dds = (USHORT)SYM_TASK_CDDAC000_DDS;
-    hw_dwr( (USHORT)( tcb + 0x0c ), hw_drd( (USHORT)( fmcd + 0x18 ) ) );
-    hw_dwr( (USHORT)( fmcd + 0x18 ), dds );
+    if( hw_drd( (USHORT)( fmcd + 0x18 ) ) != dds ) {     /* not linked -> link at head */
+        hw_dwr( (USHORT)( tcb + 0x0c ), hw_drd( (USHORT)( fmcd + 0x18 ) ) );
+        hw_dwr( (USHORT)( fmcd + 0x18 ), dds );
+    }
     owl_pcm_setup( (USHORT)SYM_RES_RING, (USHORT)SYM_RES_RING_SIZE, (USHORT)SYM_RES_VGPC );
 }

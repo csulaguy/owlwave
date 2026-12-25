@@ -6,7 +6,6 @@
 void   owl_pcm_setup( USHORT ring, USHORT ringsz, USHORT vgpc );  /* from boot */
 USHORT owl_pcm_write( UCHAR __far *buf, USHORT len );             /* RP_WRITE */
 void   owl_pcm_silence( void );                                   /* zero the ring */
-void   owl_pcm_drain( void );         /* wait for the CDDAC to read through the ring */
 void   owl_pcm_shutdown( void );                                  /* mark output down */
 void   owl_pcm_volume( USHORT pct );        /* 0..100%, square-law -> MUTEVGPC Q15 */
 #endif
