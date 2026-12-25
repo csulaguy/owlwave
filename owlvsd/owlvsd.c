@@ -143,9 +143,9 @@ static ULONG do_getdevcaps( PVOID pReq )
     p->bSupports[2]  = 1;   /* DC_HASVOLUME     */
     p->bSupports[11] = 1;   /* DC_CANPLAY       */
     p->bSupports[17] = 1;   /* DC_CANWRITE      */
-    p->bSupports[18] = 1;   /* DC_HASDATATYPES  */
-    p->bSupports[31] = 1;   /* DC_HASPOSITION   */
-    p->bSupports[34] = 1;   /* DC_HASCONNECTOR  */
+    /* NOT HASDATATYPES/HASCONNECTOR/HASPOSITION yet: advertising them makes the
+       amp-mixer MCD probe a datatype/connector table we don't publish, and the
+       open fails with MCIERR_INI_FILE. Add them once that table is modelled. */
     p->ulMax_Caps = OWLVSD_DC_MAX_DEVCAP;
     p->ulNum_Caps = OWLVSD_DC_MAX_DEVCAP;
     vlog( "GETDEVCAPS", 0, 0 );
@@ -256,6 +256,8 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
 {
     OWLINST *in = (OWLINST *)hvsd;
 
+    vlog( "ENTER", ulFunc, ulFlags );   /* trace every call so a failing open
+                                           shows the exact last command reached */
     switch( ulFunc ) {
     case VSD_OPEN:
         return do_open( ulFlags, pRequest );
@@ -297,7 +299,10 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
         return VSDERR_SUCCESS;
 
     case VSD_RESOURCE:
+        vlog( "RESOURCE", ulFlags, 0 );
+        return VSDERR_SUCCESS;
     case VSD_QUERYPRODINFO:
+        vlog( "PRODINFO", ulFlags, 0 );
         return VSDERR_SUCCESS;
 
     default:

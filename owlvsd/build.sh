@@ -11,7 +11,10 @@ MMPM2LIB=${MMPM2LIB:-/root/os2tk45/lib/mmpm2.lib}
 cd "$(dirname "$0")"
 mkdir -p out
 
-wcc386 -bt=os2 -bd -mf -6r -zq -wx -fo=out/owlvsd.obj owlvsd.c
+# -s: NO stack-overflow checks. A VSD runs on the MCD / stream-manager's own
+# thread, whose stack the __CHK prologue misjudges and faults (seen as an
+# access violation in __CHK). Mandatory for a DLL that runs on foreign threads.
+wcc386 -bt=os2 -bd -mf -6r -zq -wx -s -fo=out/owlvsd.obj owlvsd.c
 
 # Registered VSD name is OWLMWVSD: an 8-char swap-in for IBM's MWAVEVSD so the
 # MMPM2.INI VSDDRIVER= values can be repointed cleanly. See docs/MMPM.md.
