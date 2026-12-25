@@ -291,4 +291,7 @@ typedef struct {
 /* ---- our exported entry point ---- */
 ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest );
 
+/* ---- SSM API we call to report completion (resolved from mmpm2.lib) ---- */
+ULONG APIENTRY SpiSendMsg( HSTREAM hstream, HID hid, ULONG ulMsgType, PVOID pMsg );
+
 #endif /* OWLVSD_H */

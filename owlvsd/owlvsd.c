@@ -15,6 +15,7 @@
  * with hardware to test against. */
 
 #define INCL_DOSFILEMGR
+#define INCL_DOSPROCESS
 #define INCL_DOSDEVICES
 #define INCL_DOSDEVIOCTL
 #define INCL_DOSMEMMGR
@@ -34,6 +35,7 @@ typedef struct {
     ULONG   opened;
     ULONG   active;        /* between RESTORE and SAVE */
     HSTREAM hStream;       /* registered stream, 0 if none */
+    HID     hid;           /* stream-handler id, for SpiSendMsg */
     PVOID   pSHD;          /* SSM report entry (ring-0) - unused at ring 3 */
     ULONG   rate, bits, chan;
     ULONG   volume;        /* 0..100 */
@@ -176,6 +178,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
     case DDCMD_REG_STREAM: {
         PDDCMDREGISTER r = (PDDCMDREGISTER)pReq;
         in->hStream = r->hStream;
+        in->hid     = r->hid;
         in->pSHD    = r->pSHDEntryPoint;
         r->ulAddressType = ADDRESS_TYPE_VIRTUAL;   /* give us ring-3 pointers */
         in->streamTime = 0;
@@ -187,17 +190,38 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
         return VSDERR_SUCCESS;
     case DDCMD_WRITE: {
         PDDCMDREADWRITE w = (PDDCMDREADWRITE)pReq;
-        ULONG got = 0;
-        if( in->opened && w->pBuffer && w->ulBufferSize )
-            DosWrite( in->hdev, w->pBuffer, w->ulBufferSize, &got );
-        /* advance stream clock: bytes / (rate*chan*bits/8) in ms */
+        MSG_REPORTINT   m;
+        ULONG off = 0, got, spins = 0;
+        ULONG bytes = w->ulBufferSize;
+        UCHAR *p = (UCHAR *)w->pBuffer;
+
+        /* Drain the whole buffer into the DSP ring. DosWrite returns the bytes
+           the ring accepted; a short write means "ring full", so yield and
+           retry - the ring is paced by the CDDAC read pointer, so this throttles
+           us to playback rate. Bounded spin guard so a dead ring can't wedge
+           the SSM thread forever. */
+        if( in->opened && p && bytes ) {
+            while( off < bytes && spins < 4000 ) {
+                got = 0;
+                if( DosWrite( in->hdev, p + off, bytes - off, &got ) ) break;
+                if( got ) { off += got; spins = 0; }
+                else      { DosSleep( 5 ); spins++; }
+            }
+        }
         if( in->rate && in->chan && in->bits )
-            in->streamTime += ( got * 1000 )
+            in->streamTime += ( off * 1000 )
                               / ( in->rate * in->chan * ( in->bits / 8 ) );
-        /* TODO (milestone 3): report SHD_WRITE_COMPLETE for w->pBuffer to the
-           SSM via SpiSendMsg(SHC_REPORT_INT, MSG_REPORTINT). Until then the
-           stream handler will not recycle buffers - needs the box to test. */
-        vlog( "DDCMD_WRITE", w->ulBufferSize, got );
+
+        /* Hand the buffer back to the stream manager so it sends the next one. */
+        if( in->hStream ) {
+            m.ulMsgLen     = sizeof m;
+            m.pBuffer      = w->pBuffer;
+            m.ulFlag       = SHDFLAG_WRITE_COMPLETE;
+            m.ulStatus     = off;
+            m.ulStreamTime = in->streamTime;
+            SpiSendMsg( in->hStream, in->hid, SHC_REPORT_INT, &m );
+        }
+        vlog( "DDCMD_WRITE", bytes, off );
         return VSDERR_SUCCESS;
     }
     case DDCMD_CONTROL: {
