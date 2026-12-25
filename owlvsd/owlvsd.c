@@ -429,6 +429,11 @@ static void flush_silence( OWLINST *in )
 static void APIENTRY owl_drain_thread( ULONG arg )
 {
     OWLINST *in = (OWLINST *)arg;
+    /* Time-critical: on a 75 MHz box this feeder must preempt the converter/SSM to
+       keep the tiny DSP ring topped up, or it underruns and thrashes. It yields
+       constantly (DosSleep when the ring is full or the FIFO empty), so a high
+       priority starves nothing. */
+    DosSetPriority( PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0 );
     while( in->run ) {
         ULONG used = fifo_used( in );
         if( used ) {
