@@ -125,7 +125,14 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         dma_read( dx->off, (UCHAR __far *)rp->data, dx->len );
         break; }
     case MWDD_DMACASCADE: dma_cascade(); break;
-    case MWDD_RESET: hw_reset_halted(); break;
+    case MWDD_RESET:
+        /* a user program (owlsyn/owlmidi) is taking the DSP to load its own
+           image: halt it and mark our PCM boot gone, so RP_CLOSE won't write
+           play.img symbols into the foreign image, and the next PCM open does
+           a full (retried) reload instead of a stale instant-restart. */
+        hw_reset_halted();
+        owl_bootrc = OWLB_NOSTART;
+        break;
     case MWDD_START: hw_start(); break;
     default: rp->header.status |= RPERR_COMMAND;
     }
@@ -157,8 +164,17 @@ VOID Strategy( REQP_ANY FAR *rp )
         if( owl_fw_ok ) {
             /* if the DSP was up but lost its state (APM resume), force a reload */
             if( owl_bootrc == OWLB_OK && !owl_dsp_alive() ) owl_bootrc = OWLB_NOSTART;
-            if( owl_bootrc != OWLB_OK ) { owl_bootrc = owl_boot_dsp(); owl_boots++; }
-            else                        owl_dsp_start();
+            if( owl_bootrc != OWLB_OK ) {
+                /* reload PCM; the bring-up is flaky after a foreign image or a
+                   resume, so retry a few times (each attempt re-resets) */
+                int t;
+                for( t = 0; t < 4; t++ ) {
+                    owl_bootrc = owl_boot_dsp(); owl_boots++;
+                    if( owl_bootrc == OWLB_OK ) break;
+                }
+            } else {
+                owl_dsp_start();
+            }
         }
         rp->header.status |= RPDONE;
         break;
