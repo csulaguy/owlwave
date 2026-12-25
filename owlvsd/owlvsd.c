@@ -25,6 +25,7 @@
 
 /* ---- OWLMW$ ioctl contract (see dd/mwdd.h) ---- */
 #define MWDD_CAT      0x90
+#define MWDD_RESET    0x04
 #define MWDD_STATUS   0x09
 #define MWDD_VOLUME   0x0a
 typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
@@ -99,6 +100,21 @@ static void vlogs( const char *tag, const char *s )
     DosClose( h );
 }
 
+/* Map a PCM format to its MMPM WAVE_FORMAT_* subtype (os2medef.h): the SSM
+   stream protocol key is {DATATYPE_WAVEFORM, this}. A 0 subtype makes the key
+   invalid ("Invalid Stream Protocol Key", 71047) so no stream is created.
+   Tiers: 8k=0xd, 11k=0x1, 22k=0x5, 44k=0x9 base; +1 stereo, +2 16-bit. */
+static ULONG wave_subtype( ULONG rate, ULONG bits, ULONG chan )
+{
+    ULONG base, off;
+    off = ( chan >= 2 ? 1 : 0 ) + ( bits >= 16 ? 2 : 0 );
+    if(      rate >= 33075 ) base = 0x9;   /* 44.1 kHz */
+    else if( rate >= 16538 ) base = 0x5;   /* 22.05 kHz */
+    else if( rate >=  9513 ) base = 0x1;   /* 11.025 kHz */
+    else                     base = 0xd;   /* 8 kHz */
+    return base + off;
+}
+
 /* 1 if needle occurs in hay */
 static int strhas( const char *hay, const char *needle )
 {
@@ -127,7 +143,20 @@ static ULONG dev_open( OWLINST *in )
 
 static void dev_close( OWLINST *in )
 {
-    if( in->opened ) { DosClose( in->hdev ); in->opened = 0; in->hdev = 0; }
+    if( in->opened ) {
+        /* Halt the DSP before closing. Opening OWLMW$ boots the DSP and the
+           CDDAC free-runs the ring immediately, so a stream that ends (or never
+           delivers data) would leave it looping stale samples = a stuck tone,
+           even across a warm reboot. MWDD_RESET halts it; the next open re-boots
+           the DSP, so this is safe. */
+        MWDD_XFER x;
+        ULONG plen = sizeof x, dlen = 0;
+        x.base = 0; x.addr = 0; x.count = 0;
+        DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_RESET, &x, sizeof x, &plen,
+                     0L, 0L, &dlen );
+        DosClose( in->hdev );
+        in->opened = 0; in->hdev = 0;
+    }
 }
 
 static void dev_volume( OWLINST *in, ULONG pct )
@@ -177,7 +206,8 @@ static ULONG do_open( ULONG ulFlags, PVOID pReq )
                 strhas( a->pParmString, "GAIN" ) )
                 in->devtype = VSD_DEVTYPE_AMPMIX;
         }
-        a->ulDataSubType = 0;    /* required: valid PCM subtype (0 = default) */
+        a->ulDataSubType = wave_subtype( in->rate, in->bits, in->chan );
+        vlog( "SUBTYPE", a->ulDataSubType, (in->rate) );
     }
     p->hvsd = (HVSD)in;            /* hand the instance back as the handle */
     vlog( "OPEN", (ULONG)in, in->devtype );
@@ -277,6 +307,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
            retry - the ring is paced by the CDDAC read pointer, so this throttles
            us to playback rate. Bounded spin guard so a dead ring can't wedge
            the SSM thread forever. */
+        if( in->active && !in->opened ) dev_open( in );  /* lazy boot on 1st data */
         if( in->opened && p && bytes ) {
             while( off < bytes && spins < 4000 ) {
                 got = 0;
@@ -348,11 +379,15 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
         return VSDERR_SUCCESS;
     }
 
-    case VSD_RESTORE:                 /* acquire hardware: open OWLMW$ */
+    case VSD_RESTORE:                 /* become active, but do NOT boot the DSP
+                                         yet: opening OWLMW$ starts the CDDAC
+                                         free-running the ring, so booting before
+                                         any data = a stuck garbage tone. Defer
+                                         the open to the first DDCMD_WRITE. */
         if( !in ) return VSDERR_INVALID_HVSD;
         in->active = 1;
         vlog( "RESTORE", (ULONG)in, 0 );
-        return dev_open( in );
+        return VSDERR_SUCCESS;
 
     case VSD_SAVE:                     /* release hardware */
         if( !in ) return VSDERR_INVALID_HVSD;
