@@ -116,18 +116,19 @@ int main( int argc, char **argv )
     USHORT action, got;
     static short pcm[2048];        /* 1024 stereo frames = 4096 bytes */
     const char *fn = 0;
-    int i, t, volpct = 100, resetmode = 0;  /* hardware (DSP) volume */
+    int i, t, volpct = 100, resetmode = 0, dmamode = 0;  /* hardware (DSP) volume */
 
     for( i = 1; i < argc; i++ ) {
         char *a = argv[i];
         if( a[0] == '/' || a[0] == '-' ) {
             a++;
             if( !stricmp( a, "reset" ) ) resetmode = 1;   /* debug: halt the DSP, exit */
+            else if( !stricmp( a, "dma" ) ) dmamode = 1;  /* report the synth DMA buffer */
             else if( i + 1 < argc && !stricmp( a, "vol" ) ) volpct = atoi( argv[++i] );
-            else { fprintf( stderr, "usage: owlplay [/vol PCT] [/reset] FILE.WAV\n" ); return 1; }
+            else { fprintf( stderr, "usage: owlplay [/vol PCT] [/reset] [/dma] FILE.WAV\n" ); return 1; }
         } else fn = a;
     }
-    if( !fn && !resetmode ) { fprintf( stderr, "usage: owlplay [/vol PCT] [/reset] FILE.WAV\n" ); return 1; }
+    if( !fn && !resetmode && !dmamode ) { fprintf( stderr, "usage: owlplay [/vol PCT] [/reset] [/dma] FILE.WAV\n" ); return 1; }
     if( fn && wav_open( fn ) ) return 1;
 
     if( DosOpen( (PSZ)"OWLMW$", &h, &action, 0L, 0, 0x01, 0x0042, 0L ) ) {
@@ -153,6 +154,22 @@ int main( int argc, char **argv )
                     si.up ? "- DSP UP, streaming" : "- DSP NOT up (silent)" );
             if( !si.up )
                 fprintf( stderr, "warning: DSP not up; you won't hear anything.\n" );
+        }
+        /* report the wavetable synth's DMA buffer (phys addr + whether <16MB) */
+        if( dmamode ) {
+#pragma pack(1)
+            struct { unsigned long phys, size; USHORT rc; } di;
+#pragma pack()
+            static const char *drc[] = { "OK (<16MB, usable)", "AllocPhys failed",
+                                         "ABOVE 16MB (unusable for ISA DMA)" };
+            memset( &di, 0, sizeof di );
+            if( DosDevIOCtl( &di, &px, 0x0b /*MWDD_DMAINFO*/, 0x90 /*MWDD_CAT*/, h ) == 0 )
+                printf( "synth DMA buffer: phys=%08lx size=%lu rc=%u %s\n",
+                        di.phys, di.size, di.rc, di.rc < 3 ? drc[di.rc] : "?" );
+            else
+                fprintf( stderr, "MWDD_DMAINFO ioctl failed\n" );
+            DosClose( h );
+            return 0;
         }
         /* debug: halt the DSP to simulate a resume (then exit, leaving it dead) */
         if( resetmode ) {

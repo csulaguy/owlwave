@@ -9,6 +9,7 @@
 #include "owlhw.h"
 #include "owlpcm.h"
 #include "owlboot.h"
+#include "owldma.h"
 #pragma intrinsic(inpw,outpw)
 
 ULONG  DevHlp;                 /* set by StratInit */
@@ -106,6 +107,10 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         si->base = mw_base; si->boots = owl_boots;
         break; }
     case MWDD_VOLUME: owl_pcm_volume( x->count ); break;
+    case MWDD_DMAINFO: {
+        MWDD_DMAINFO_T __far *di = (MWDD_DMAINFO_T __far *)rp->data;
+        di->phys = dma_phys; di->size = dma_size; di->rc = (USHORT)dma_rc;
+        break; }
     case MWDD_RESET: hw_reset_halted(); break;
     case MWDD_START: hw_start(); break;
     default: rp->header.status |= RPERR_COMMAND;

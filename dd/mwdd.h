@@ -2,7 +2,9 @@
  * Copyright (C) 2026 Paul Khoury */
 /* mwdd.h - OWLMW$ single-file OS/2 physical device driver: shared defs.
    One .SYS replaces IBM's MWAVEDD/MEIO0430/MWBD0400 + loader DLLs for audio.
-   Data path is I/O ports (no ISA DMA), so the >16 MB limit never applies. */
+   PCM output uses I/O ports (no ISA DMA), so the >16 MB limit never applies to
+   it; the wavetable synth (SYN22K) bus-masters samples from RAM and so needs a
+   sub-16MB DMA buffer (see owldma.h / docs/MIDI.md). */
 #ifndef MWDD_H
 #define MWDD_H
 /* the including .c must include devdefs.h and devreqp.h first (they are
@@ -28,12 +30,15 @@
 #define MWDD_CFGREAD 0x08   /* parm -> MWDD_XFER (addr=index), data <- USHORT */
 #define MWDD_STATUS  0x09   /* data <- MWDD_STATUSINFO: DSP bring-up result */
 #define MWDD_VOLUME  0x0a   /* parm -> MWDD_XFER.count = volume 0..100% */
+#define MWDD_DMAINFO 0x0b   /* data <- MWDD_DMAINFO_T: synth DMA buffer phys+size */
 
 #pragma pack(__push,1);
 typedef struct { USHORT ctrl; USHORT chipid; USHORT base; } MWDD_PROBEINFO;
 typedef struct { USHORT base; USHORT addr; USHORT count; } MWDD_XFER;
 /* bootrc = last owl_boot_dsp() OWLB_* code; up = 1 once PCM output is live */
 typedef struct { USHORT ctrl; USHORT bootrc; USHORT up; USHORT words; USHORT base; USHORT boots; } MWDD_STATUSINFO;
+/* synth DMA buffer: phys + size for the caller to build PFT/VCBs; rc = OWLD_* */
+typedef struct { ULONG phys; ULONG size; USHORT rc; } MWDD_DMAINFO_T;
 
 /* generic OS/2 IOCtl request packet (not in the DDK sample's devreqp.h) */
 typedef struct {

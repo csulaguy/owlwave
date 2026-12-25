@@ -8,6 +8,7 @@
 #include "devaux.h"
 #include "mwdd.h"
 #include "owlboot.h"
+#include "owldma.h"
 #pragma code_seg ( "_INITCODE" ) ;
 #pragma data_seg ( "_INITDATA", "INITDATA" ) ;
 #pragma intrinsic(inpw,outpw)
@@ -46,6 +47,19 @@ void StratInit( REQP_INIT FAR *rp )
         ws( "  firmware staged - the DSP boots on first open of OWLMW$.\r\n" );
     else
         ws( "  *** firmware not staged - OWLMW$ will stay silent. ***\r\n" );
+
+    /* allocate the wavetable synth's ISA-DMA buffer now (INIT = low, unfragmented)
+       and report where it landed: it must be below the 16 MB ISA bus-master ceiling */
+    ws( "  allocating synth DMA buffer (sub-16MB)...\r\n" );
+    dma_init();
+    whex( "    phys high word    = ", (USHORT)( dma_phys >> 16 ), 0 );
+    whex( "    phys low word     = ", (USHORT)( dma_phys & 0xffff ), 0 );
+    if( dma_rc == OWLD_OK )
+        ws( "    DMA buffer OK - below 16MB, usable for the synth.\r\n" );
+    else if( dma_rc == OWLD_ABOVE16M )
+        ws( "    *** DMA buffer is ABOVE 16MB - unusable for ISA DMA (need VMAlloc). ***\r\n" );
+    else
+        ws( "    *** AllocPhys failed - no synth DMA buffer. ***\r\n" );
 
     c = inpw( mw_base + MW_CTRL );
     whex( "  board I/O at init   = ", c, 0 );
