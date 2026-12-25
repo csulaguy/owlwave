@@ -193,14 +193,29 @@ static ULONG do_getdevcaps( OWLINST *in, ULONG ulFlags, PVOID pReq )
        category: an amp-mixer (9) must report DC_CAN_MIX or the amp-mixer MCD
        aborts the open; a waveaudio (7) reports play/write. */
     owl_memset( p->bSupports, 0, sizeof(p->bSupports) );
-    p->bSupports[0]  = 1;   /* DC_HASAUDIO      */
-    p->bSupports[2]  = 1;   /* DC_HASVOLUME     */
+    p->bSupports[0]  = 1;   /* DC_HASAUDIO             */
+    p->bSupports[2]  = 1;   /* DC_HASVOLUME            */
     if( dt == VSD_DEVTYPE_AMPMIX ) {
-        p->bSupports[34] = 1;   /* DC_HASCONNECTOR */
-        p->bSupports[47] = 1;   /* DC_CAN_MIX      */
+        /* An output amp-mixer: its PARMSTRING declares TREBLE/BASS/PITCH/GAIN/
+           BALANCE, so GETDEVCAPS must confirm DC_HASAUDIOATTRIBUTES or AUDIOMCD
+           treats the mixer as malformed and aborts before it ever opens the
+           waveaudio VSD or starts the stream. Advertise the full PCM-accepting
+           output-mixer profile so AUDIOMCD will route the wave stream here. */
+        p->bSupports[4]  = 1;   /* DC_HASAUDIOATTRIBUTES  */
+        p->bSupports[5]  = 1;   /* DC_HASAUDIOCAPABILITIES */
+        p->bSupports[11] = 1;   /* DC_CANPLAY             */
+        p->bSupports[15] = 1;   /* DC_HASMONITOR          */
+        p->bSupports[17] = 1;   /* DC_CANWRITE            */
+        p->bSupports[18] = 1;   /* DC_HASDATATYPES        */
+        p->bSupports[34] = 1;   /* DC_HASCONNECTOR        */
+        p->bSupports[47] = 1;   /* DC_CAN_MIX             */
+        p->bSupports[55] = 1;   /* DC_CANSTREAM           */
     } else {                    /* waveaudio / sequencer / unknown: playback */
-        p->bSupports[11] = 1;   /* DC_CANPLAY      */
-        p->bSupports[17] = 1;   /* DC_CANWRITE     */
+        p->bSupports[4]  = 1;   /* DC_HASAUDIOATTRIBUTES  */
+        p->bSupports[11] = 1;   /* DC_CANPLAY             */
+        p->bSupports[17] = 1;   /* DC_CANWRITE            */
+        p->bSupports[18] = 1;   /* DC_HASDATATYPES        */
+        p->bSupports[55] = 1;   /* DC_CANSTREAM           */
     }
     p->ulMax_Caps = OWLVSD_DC_MAX_DEVCAP;
     p->ulNum_Caps = OWLVSD_DC_MAX_DEVCAP;
