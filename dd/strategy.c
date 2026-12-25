@@ -127,9 +127,13 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
     case MWDD_DMACASCADE: dma_cascade(); break;
     case MWDD_RESET:
         /* a user program (owlsyn/owlmidi) is taking the DSP to load its own
-           image: halt it and mark our PCM boot gone, so RP_CLOSE won't write
-           play.img symbols into the foreign image, and the next PCM open does
-           a full (retried) reload instead of a stale instant-restart. */
+           image: mask ch7 FIRST (a reset with the DSP still able to bus-master
+           can wedge the box), halt it, and mark our PCM boot gone so RP_CLOSE
+           won't write play.img symbols into the foreign image and the next PCM
+           open does a full (retried) reload instead of a stale instant-restart.
+           Both apps RESET before enabling the cascade, so this also leaves ch7
+           masked at synth start-up. */
+        dma_mask();
         hw_reset_halted();
         owl_bootrc = OWLB_NOSTART;
         break;

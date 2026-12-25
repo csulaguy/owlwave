@@ -96,3 +96,12 @@ void dma_cascade( void )
     outb( 0xd6, 0xc3 );   /* mode: cascade (0xc0) | channel 3 */
     outb( 0xd4, 0x03 );   /* unmask channel */
 }
+
+/* Mask ISA DMA2 channel 7 so the DSP can no longer bus-master the ISA bus.
+   MUST happen before the DSP is reset/halted/powered down and before a warm
+   reboot: a reset with ch7 still in cascade can wedge the machine (the DSP's
+   bus-master state is sticky across a warm boot).  See docs/STATUS.md. */
+void dma_mask( void )
+{
+    outb( 0xd4, 0x07 );   /* set mask bit on channel 3-of-DMA2 (= system ch7) */
+}

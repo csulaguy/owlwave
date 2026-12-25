@@ -21,6 +21,7 @@
 #include "owlpcm.h"
 #include "owlsym.h"
 #include "owlboot.h"
+#include "owldma.h"
 /* resident: default _TEXT/_DATA (no INIT segment pragma) */
 
 #define SPINS   250000UL       /* bwait() poll cap - bounds a FAILED boot to ~1s
@@ -195,6 +196,7 @@ int owl_boot_dsp( void )
 {
     int rc;
     if( !owl_fw_ok ) return OWLB_NOFW;
+    dma_mask();            /* PCM never bus-masters; ensure ch7 is masked before reset */
     hw_reset_halted();
     rc = load_image();
     if( rc ) return rc;
