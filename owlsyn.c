@@ -383,11 +383,170 @@ static int play_note(int periods, int hold_ms)
 	return 0;
 }
 
+/* Fill the DMA buffer with one looped waveform + its one-entry PFT (at buffer
+   start); enable the ISA bus; return the PFT's phys address, 0 on failure. */
+static unsigned long setup_sample(int periods)
+{
+	unsigned long phys, bsize, dataphys;
+	static unsigned char samp[NSAMP];
+	unsigned short pft[3]; int i;
+	if (dma_info(&phys, &bsize) != 0 || !phys) return 0;
+	dma_cascade();
+	for (i = 0; i < NSAMP; i++) {
+		long v = (long)(100.0 * sin(2.0 * 3.14159265358979 * periods * i / NSAMP));
+		if (v > 127) v = 127; if (v < -128) v = -128;
+		samp[i] = (unsigned char)(v & 0xff);
+	}
+	dataphys = phys + 2 * PFTW;
+	dma_put(2 * PFTW, samp, NSAMP);
+	pft[0] = (unsigned short)(dataphys & 0xffff);
+	pft[1] = (unsigned short)(dataphys >> 16);
+	pft[2] = NSAMP / 2;
+	dma_put(0, pft, 6);
+	return phys;
+}
+
+/* Note-on on voice v: MIDI key relative to the sample's root, log pitch
+   0x1000/octave, clamped to SYN22K's range (down 3 oct, up ~7 semitones). */
+static void note_on(int v, unsigned long pftphys, int key, int root, int level)
+{
+	unsigned long vcb0 = sym("RES.VCB0"), dbuf = sym("RES.DBUF"), glob = sym("SYN22K.GLOBAL");
+	unsigned short b[15];
+	long pc = (long)(key - root) * 4096 / 12;
+	if (pc > 0x0955) pc = 0x0955;
+	if (pc < -0x3000) pc = -0x3000;
+	memset(b, 0, sizeof b);
+	b[0] = (unsigned short)level; b[2] = 0x100; b[3] = 0x4000; b[4] = (unsigned short)pc;
+	b[7] = (unsigned short)(pftphys & 0xffff); b[8] = (unsigned short)(pftphys >> 16); b[9] = 1;
+	b[10] = (unsigned short)(pftphys & 0xffff); b[11] = (unsigned short)(pftphys >> 16); b[12] = 1;
+	b[13] = 0x1c; b[14] = (unsigned short)(((dbuf / 2) + 0x40 * v) | 0x8000);
+	mw_dwrite(base, (unsigned short)((vcb0 + 2 * VCBW * v + 2) / 2), b, 15);
+	dwr(glob + 0xa, 1);
+}
+
+static void note_off(int v)
+{
+	unsigned long vcb0 = sym("RES.VCB0");
+	dwr(vcb0 + 2 * VCBW * v + 0x1c, 0);   /* +0xE = 0: hard stop */
+	dwr(sym("SYN22K.GLOBAL") + 0xa, 1);
+}
+
+/* Play a melody to prove polyphony + pitch + timing (voice engine core).
+   Root C5 (72); the tune sits below it so every note pitches down (safe). */
+static int play_song(void)
+{
+	static const int mel[] = { 72,72,79,79,81,81,79, 77,77,76,76,74,74,72 };
+	static const int dur[] = { 350,350,350,350,350,350,650, 350,350,350,350,350,350,650 };
+	int n = (int)(sizeof mel / sizeof mel[0]), i, v = 0, nv = nvoices < 1 ? 1 : nvoices;
+	unsigned long pftphys = setup_sample(10);
+	if (!pftphys) { printf("DMA buffer not usable\n"); return 1; }
+	printf("playing %d-note melody (Twinkle)...\n", n);
+	for (i = 0; i < n; i++) {
+		note_on(v, pftphys, mel[i], 84, 0x6000);   /* sample root = C6 (84) */
+		msleep(dur[i] - 40);
+		note_off(v);
+		msleep(40);
+		v = (v + 1) % nv;
+	}
+	printf("melody done (ERRIDENT=%04x)\n", drd(sym("ERRIDENT")));
+	return 0;
+}
+
+/* ---- Standard MIDI File playback (one timbre: the synth waveform) ----
+   A proving vehicle for real .MID files; GM instrument samples are the other
+   session's 32-bit engine.  Single synthetic sample -> ~3-octave usable range
+   around root C5; notes outside clamp.  Timing is DosSleep-coarse for now. */
+static int vk[16], vc[16], von[16];   /* per-voice: key, channel, active */
+#define MIDI_ROOT 72
+
+static unsigned long midi_var(unsigned char **pp, unsigned char *end)
+{
+	unsigned long v = 0; int c;
+	do { if (*pp >= end) return v; c = *(*pp)++; v = (v << 7) | (c & 0x7f); } while (c & 0x80);
+	return v;
+}
+
+static void mon(int ch, int k, int vel, unsigned long pftphys, int nv)
+{
+	int i, v = -1;
+	long level;
+	for (i = 0; i < nv; i++) if (!von[i]) { v = i; break; }
+	if (v < 0) { v = 0; note_off(0); }        /* steal voice 0 if all busy */
+	level = 0x3000 + (long)vel * 0x40; if (level > 0x7fff) level = 0x7fff;
+	note_on(v, pftphys, k, MIDI_ROOT, (int)level);
+	von[v] = 1; vk[v] = k; vc[v] = ch;
+}
+
+static void moff(int ch, int k, int nv)
+{
+	int i;
+	for (i = 0; i < nv; i++) if (von[i] && vk[i] == k && vc[i] == ch) { note_off(i); von[i] = 0; }
+}
+
+static int play_mid(const char *fn)
+{
+	static unsigned char m[0x8000];
+	FILE *f = fopen(fn, "rb");
+	unsigned char *p, *end;
+	unsigned long tlen, tempo = 500000, notes = 0;
+	long n, i;
+	int fmt, ntrk, div, nv = nvoices < 1 ? 1 : nvoices, run = 0, laston = 0;
+	double us_per_tick;
+	unsigned long pftphys;
+
+	if (!f) { perror(fn); return 1; }
+	n = fread(m, 1, sizeof m, f); fclose(f);
+	if (n < 14 || memcmp(m, "MThd", 4)) { printf("%s: not a MIDI file\n", fn); return 1; }
+	fmt = m[8] << 8 | m[9]; ntrk = m[10] << 8 | m[11]; div = m[12] << 8 | m[13];
+	if (div & 0x8000 || div == 0) { printf("SMPTE timing unsupported\n"); return 1; }
+	printf("%s: format %d, %d track(s), %d ticks/quarter, %ld bytes%s\n",
+	       fn, fmt, ntrk, div, n, ntrk > 1 ? " (playing track 1 only)" : "");
+	/* first MTrk */
+	for (i = 14; i + 8 <= n && memcmp(m + i, "MTrk", 4); )
+		i += 8 + ((unsigned long)m[i+4]<<24 | (unsigned long)m[i+5]<<16 | m[i+6]<<8 | m[i+7]);
+	if (i + 8 > n) { printf("no MTrk\n"); return 1; }
+	tlen = (unsigned long)m[i+4]<<24 | (unsigned long)m[i+5]<<16 | m[i+6]<<8 | m[i+7];
+	p = m + i + 8; end = p + tlen; if (end > m + n) end = m + n;
+
+	for (i = 0; i < 16; i++) von[i] = 0;
+	pftphys = setup_sample(10);
+	if (!pftphys) { printf("DMA buffer not usable\n"); return 1; }
+	us_per_tick = (double)tempo / div;
+	printf("playing (up to %d voices)...\n", nv);
+
+	while (p < end) {
+		unsigned long dt = midi_var(&p, end);
+		int st, ev, ch;
+		if (dt) { unsigned long ms = (unsigned long)(dt * us_per_tick / 1000.0 + 0.5); if (ms) msleep(ms); laston = 0; }
+		if (p >= end) break;
+		if (*p & 0x80) { st = *p++; run = st; } else st = run;
+		ev = st & 0xf0; ch = st & 0x0f;
+		if (ev == 0x90) {
+			int k = *p++, vv = *p++;
+			if (vv) { if (laston) msleep(2); mon(ch, k, vv, pftphys, nv); notes++; laston = 1; }
+			else moff(ch, k, nv);
+		} else if (ev == 0x80) { int k = *p++; p++; moff(ch, k, nv); }
+		else if (ev == 0xa0 || ev == 0xb0 || ev == 0xe0) p += 2;
+		else if (ev == 0xc0 || ev == 0xd0) p += 1;
+		else if (st == 0xff) {
+			int type = *p++; unsigned long len = midi_var(&p, end);
+			if (type == 0x51 && len == 3) { tempo = (unsigned long)p[0]<<16 | (unsigned long)p[1]<<8 | p[2]; us_per_tick = (double)tempo / div; }
+			if (type == 0x2f) break;
+			p += len;
+		} else if (st == 0xf0 || st == 0xf7) { unsigned long len = midi_var(&p, end); p += len; }
+		else break;
+	}
+	for (i = 0; i < 16; i++) if (von[i]) note_off((int)i);
+	printf("done: %lu notes played, ERRIDENT=%04x\n", notes, drd(sym("ERRIDENT")));
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *img = "C:\\OWLWAVE\\SYNI.IMG";
 	const char *syf = "C:\\OWLWAVE\\SYNI.SYM";
-	int note = 1, periods = 10, hold = 3000;
+	const char *mid = 0;
+	int note = 1, periods = 10, hold = 3000, song = 0;
 	int i;
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "/base") && i + 1 < argc) base = (unsigned short)strtoul(argv[++i], 0, 16);
@@ -395,11 +554,14 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "/sym") && i + 1 < argc) syf = argv[++i];
 		else if (!strcmp(argv[i], "/nv") && i + 1 < argc) nvoices = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "/boot")) note = 0;              /* boot only, no note */
+		else if (!strcmp(argv[i], "/song")) song = 1;             /* play a melody */
+		else if (!strcmp(argv[i], "/mid") && i + 1 < argc) mid = argv[++i];  /* play a .MID */
 		else if (!strcmp(argv[i], "/hz") && i + 1 < argc) periods = (int)((long)atoi(argv[++i]) * NSAMP / 22050);
 		else if (!strcmp(argv[i], "/hold") && i + 1 < argc) hold = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "/ring")) hold = 0;              /* leave the note ringing */
 		else if (!strcmp(argv[i], "/q")) verbose = 0;
-		else { fprintf(stderr, "usage: owlsyn [/base 4e30] [/img F] [/sym F] [/nv N] [/boot] [/hz N] [/hold MS] [/ring] [/q]\n"); return 2; }
+		else { fprintf(stderr, "usage: owlsyn [/base 4e30] [/img F] [/sym F] [/nv N]\n"
+		                       "              [/boot] [/song] [/mid FILE] [/hz N] [/hold MS] [/ring] [/q]\n"); return 2; }
 	}
 	if (periods < 1) periods = 1;
 	if (mw_ctrl(base) == 0xffff) { fprintf(stderr, "cannot open OWLMW$ (is OWLMWDD.SYS loaded?)\n"); return 1; }
@@ -408,6 +570,8 @@ int main(int argc, char **argv)
 	if (verbose) printf("owlsyn: %d symbols, booting %s\n", nsym, img);
 	if (boot(img)) { printf("synth bring-up FAILED\n"); return 1; }
 	printf("SYN22K up: %d-voice wavetable synth running (SBUF->vGPC->CDDAC000->codec).\n", nvoices);
+	if (mid) return play_mid(mid);
+	if (song) return play_song();
 	if (note) return play_note(periods, hold);
 	printf("(boot only - no note; run without /boot to play a test tone)\n");
 	return 0;
