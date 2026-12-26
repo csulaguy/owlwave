@@ -134,6 +134,14 @@ if stream(srcdir'OWLMWVSD.DLL','c','query exists') \= '' then do
    say '  (VSD copied - still must be registered in MMPM2.INI, see INSTALL.md)'
 end
 
+/* IBM MIDI instrument samples (569 WAVs) -> C:\OWLWAVE\SAMPLES, if shipped. */
+if stream(srcdir'SAMPLES\ACCORD46.WAV','c','query exists') \= '' then do
+   smpdir = owldir'\SAMPLES'
+   call SysMkDir smpdir
+   '@copy' srcdir'SAMPLES\*.WAV' smpdir '1>nul 2>&1'
+   say '  copied MIDI samples to' smpdir
+end
+
 say ''
 say 'Done.  Reboot the ThinkPad to load the driver.'
 say 'After it is up:   C: & CD \OWLWAVE & OWLPLAY TEST.WAV'

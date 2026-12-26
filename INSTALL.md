@@ -13,6 +13,7 @@ the ThinkPad 755CD/CE/CV/CX Mwave DSP. There are two pieces:
 | `OWLPLAY.EXE` | `C:\OWLWAVE\` | command-line WAV player (talks to `OWLMW$`) |
 | `TEST.WAV`    | `C:\OWLWAVE\` | a short test tone |
 | `OWLMWVSD.DLL`| `C:\MMOS2\DLL\` | MMPM/2 VSD: system sounds, Sound Recorder, any MCI app |
+| `SAMPLES\*.WAV`| `C:\OWLWAVE\SAMPLES\` | IBM's 569 MIDI instrument samples, for `owlmidi`/`owlmseq` |
 
 > **One honest caveat.** The audio path is entirely ours — but we still keep
 > **one** IBM file loaded: `MWBD0400.SYS` (the board-enable). It powers the

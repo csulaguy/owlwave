@@ -30,7 +30,8 @@ ring over port I/O, so there's no >16&nbsp;MB buffer to get wrong.
 - **MIDI, two ways** — [`owlmidi`](owlmidi/README.md) drives IBM's **SYN22K** wavetable synth on
   the DSP directly; [`owlmseq`](owlmidi/README.md) renders the same instrument samples **on the
   CPU** and streams the result as PCM through the normal audio path, so MIDI coexists with system
-  sounds and needs no DSP image swap. (IBM's instrument samples are not included — see `NOTICE.md`.)
+  sounds and needs no DSP image swap. (The IBM instrument samples **are** bundled — see `NOTICE.md`
+  for their IBM copyright.)
 
 **WPS system sounds work** — folder-open, errors, startup and the rest play through the VSD.
 The audio stack is complete. Still on the roadmap (the stack is fully usable without them):
@@ -56,7 +57,9 @@ Still on the roadmap, and not needed for the stack to work: **APM suspend/resume
 (dead-DSP detection works; the codec re-init on in-place reload is being finished), and
 **OwlAmp**, the skinned MP3 player.
 
-IBM's instrument samples (needed for MIDI) are not included — see [`NOTICE.md`](NOTICE.md).
+IBM's instrument samples (needed for MIDI) are bundled in `deploy/SAMPLES/` — they're IBM's
+property, included with attribution so one download is a complete install; see
+[`NOTICE.md`](NOTICE.md).
 
 ## Build
 
@@ -106,12 +109,12 @@ competent hands can of course just drop the files in and edit `CONFIG.SYS`/`MMPM
 
 ## Download
 
-Prebuilt binaries live in [`deploy/`](deploy/): the driver (`OWLMWDD.SYS`), the VSD DLL, the
-players (`OWLPLAY.EXE`, `OWLMIDI.EXE`, `OWLMSEQ.EXE`), the DSP image, and a bootable install
-floppy (`owlwave.img`). A tagged **release `.zip`** bundles the same files with `deploy/README.TXT`
-— the step-by-step `CONFIG.SYS` and `MMPM2.INI` edits — so install is: unzip, copy, edit two
-config files, cold-boot. No installer program; OS/2 users don't need their hand held. (IBM's MIDI
-instrument samples are not redistributed — drop your own into `C:\OWLWAVE\SAMPLES`.)
+Prebuilt binaries live in [`deploy/`](deploy/): the driver (`OWLMWDD.SYS`), the VSD DLL
+(`OWLMWVSD.DLL`), the players (`OWLPLAY.EXE`, `OWLMIDI.EXE`, `OWLMSEQ.EXE`), the DSP image, IBM's
+569 instrument samples in `deploy/SAMPLES/`, and a bootable install floppy (`owlwave.img`).
+`deploy/INSTALL.CMD` does the whole install (see [`INSTALL.md`](INSTALL.md)). The MIDI samples are
+IBM's property, included with attribution (see `NOTICE.md`), so **one download is a complete
+install** — no hunting down IBM's drivers first.
 
 ## Layout
 
@@ -167,10 +170,12 @@ Part of the **Owl** family of ThinkPad 755 drivers:
 
 ## IBM material
 
-This repository includes IBM's Mwave DSP microcode (the `OWLMW.IMG` image and the `owlfw.c`
-array built from it) so the hardware can actually run. **It is the property of IBM, not of this
-project's author, and is not covered by this project's license.** Details and a takedown contact:
-[`NOTICE.md`](NOTICE.md).
+This repository includes IBM's Mwave DSP microcode (the `OWLMW.IMG`/`SYNI.IMG` images and the
+`owlfw.c` array built from them) and IBM's 569 wavetable instrument samples (`deploy/SAMPLES/`) so
+the hardware can actually run and play MIDI out of the box. **These are the property of IBM, not of
+this project's author, and are not covered by this project's license** — they're included
+unmodified, with attribution, solely so this abandoned hardware stays usable. Full list and a
+takedown contact: [`NOTICE.md`](NOTICE.md).
 
 ## License
 
