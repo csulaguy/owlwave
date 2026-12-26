@@ -23,19 +23,40 @@ ring over port I/O, so there's no >16&nbsp;MB buffer to get wrong.
   late in boot), so OwlWave stages the firmware at init and boots the DSP on first open of `OWLMW$`.
 - **One file** — `OWLMWDD.SYS` is the whole audio driver. The only IBM module still needed is the
   board-power driver `MWBD0400.SYS`.
+- **MMPM/2 audio** — a ring-3 VSD (`OWLMWVSn.DLL`) plugs the driver into OS/2's multimedia stack,
+  so ordinary MCI apps play through it: WAVs play (and stop cleanly) in the **Multimedia Player**,
+  and any app that opens "Digital Audio" works. Handles any PCM format (resamples to the DSP's
+  native 44.1 kHz/16-bit/stereo), so 11 kHz/8-bit/mono system-sound WAVs play too.
+- **MIDI, two ways** — [`owlmidi`](owlmidi/README.md) drives IBM's **SYN22K** wavetable synth on
+  the DSP directly; [`owlmseq`](owlmidi/README.md) renders the same instrument samples **on the
+  CPU** and streams the result as PCM through the normal audio path, so MIDI coexists with system
+  sounds and needs no DSP image swap. (IBM's instrument samples are not included — see `NOTICE.md`.)
 
-**Planned:** DSP-native wavetable MIDI (IBM's SYN22K synth, ported from the Linux side — see the
-port plan in [`docs/MIDI.md`](docs/MIDI.md)), an MMPM/2 VSD so system sounds and MCI apps route
-through it, APM suspend/resume reload, and **OwlAmp**, a skinned MP3 player (libmad) that reads
+**WPS system sounds work** — folder-open, errors, startup and the rest play through the VSD.
+The audio stack is complete. Still on the roadmap (the stack is fully usable without them):
+APM suspend/resume DSP reload, and **OwlAmp**, a skinned MP3 player (libmad) that reads
 Winamp 2.x classic skins.
 
 ## Status
 
-**Works on real hardware** — ThinkPad 755CX under OS/2 Warp. Clean PCM playback (tones and
-real recorded speech), working volume, clean stop + instant restart, boots unattended.
-APM suspend/resume reload is in progress (dead-DSP detection works; the codec re-init on reload
-is being finished). MIDI files play on the DSP's wavetable synth with [`owlmidi`](owlmidi/README.md)
-(IBM's instrument samples are not included). The MMPM/2 VSD is next.
+**The audio stack is complete and works on real hardware** — tested on a ThinkPad 755CX under
+OS/2 Warp 4.52. Nothing here is fixpack-dependent: the PDD model, the MMPM/2 VSD interface, and
+the 16-bit DevHlp calls it uses all shipped in **Warp 3**, so it's expected to run on Warp 3 and
+up unchanged.
+
+- **PCM playback** — clean, with working volume, clean stop + instant restart; boots unattended.
+  No ring thrash before or after a clip. ✅
+- **MMPM/2 audio (the VSD)** — WAVs play and stop cleanly in the OS/2 Multimedia Player and any
+  other MCI app; any PCM format is resampled to the DSP's native rate. ✅
+- **WPS system sounds** — folder-open, errors, startup and the rest play through the VSD. ✅
+- **MIDI** — `owlmidi` (DSP SYN22K synth) and `owlmseq` (CPU software synth → PCM) both play MIDI
+  files on the 755CX. ✅
+
+Still on the roadmap, and not needed for the stack to work: **APM suspend/resume** DSP reload
+(dead-DSP detection works; the codec re-init on in-place reload is being finished), and
+**OwlAmp**, the skinned MP3 player.
+
+IBM's instrument samples (needed for MIDI) are not included — see [`NOTICE.md`](NOTICE.md).
 
 ## Build
 
@@ -52,6 +73,11 @@ for the design and [`docs/DSPINIT.md`](docs/DSPINIT.md) for the DSP boot/mixer d
 
 ## Install (on the 755)
 
+The easy path: copy `deploy/` to the ThinkPad and run **`INSTALL`** (`deploy/INSTALL.CMD`, a REXX
+script) — it backs up `CONFIG.SYS`, REM-outs IBM's Mwave audio lines, keeps the board-power driver,
+adds OwlWave, and copies the files. `INSTALL /U` undoes it. See [`INSTALL.md`](INSTALL.md) for the
+full walkthrough (and the VSD/`MMPM2.INI` step for system sounds). To do it by hand instead:
+
 1. Copy `OWLMWDD.SYS`, the DSP image `OWLMW.IMG`, and `OWLPLAY.EXE` to `C:\OWLWAVE\`.
 2. In `CONFIG.SYS`, keep only IBM's board-power line and add OwlWave:
    ```
@@ -64,17 +90,71 @@ for the design and [`docs/DSPINIT.md`](docs/DSPINIT.md) for the DSP boot/mixer d
 
 A ready-to-use install floppy is in [`deploy/owlwave.img`](deploy/owlwave.img).
 
+### MMPM/2 audio (play through the Multimedia Player, system sounds, MIDI)
+
+To route OS/2's multimedia stack through OwlWave, install the VSD alongside the driver:
+
+1. Copy the VSD DLL to `C:\MMOS2\DLL\` (8-char name, e.g. `OWLMWVSR.DLL`).
+2. In `C:\MMOS2\MMPM2.INI`, point the **Waveaudio** and **Ampmix** devices' `VSDDRIVER=` at that
+   name. (OS/2 pins the INI and the DLL, so this is a cold-boot change.)
+3. Cold-boot. WAVs now play in the Multimedia Player; MIDI plays with
+   [`owlmseq`](owlmidi/README.md) (software synth, coexists with PCM) or
+   [`owlmidi`](owlmidi/README.md) (DSP synth).
+
+The release bundle ships the DLL and the exact INI lines so you don't hand-edit the binary INI;
+competent hands can of course just drop the files in and edit `CONFIG.SYS`/`MMPM2.INI` directly.
+
+## Download
+
+Prebuilt binaries live in [`deploy/`](deploy/): the driver (`OWLMWDD.SYS`), the VSD DLL, the
+players (`OWLPLAY.EXE`, `OWLMIDI.EXE`, `OWLMSEQ.EXE`), the DSP image, and a bootable install
+floppy (`owlwave.img`). A tagged **release `.zip`** bundles the same files with `deploy/README.TXT`
+— the step-by-step `CONFIG.SYS` and `MMPM2.INI` edits — so install is: unzip, copy, edit two
+config files, cold-boot. No installer program; OS/2 users don't need their hand held. (IBM's MIDI
+instrument samples are not redistributed — drop your own into `C:\OWLWAVE\SAMPLES`.)
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `dd/` | the driver: `header.c` (device header `OWLMW$`), `strategy.c` (dispatch + DSP port protocol), `stratini.c` (init), `owlboot.c` (DSP boot/stop/start), `owlpcm.c` (ring streaming), `build.sh` |
+| `owlvsd/` | the **MMPM/2 VSD** (`owlvsd.c` → `OWLMWVSn.DLL`): bridges MCI/MMPM audio to `OWLMW$`, resamples any PCM format; `tools/` has REXX sound-scheme helpers |
 | `owlplay.c`, `build.sh` | a thin user-mode WAV player that streams to `OWLMW$` |
-| [`owlmidi/`](owlmidi/README.md) | **owlmidi**, the included MIDI player: tracker-style text-mode screen and mixer; works on a 755CX |
+| [`owlmidi/`](owlmidi/README.md) | **owlmidi** (DSP SYN22K wavetable synth) and **owlmseq** (`owlsoft.h`: CPU software synth → PCM through the sound path) — two MIDI players; both work on a 755CX |
 | `mwplay.c`, `mwio.*` | the earlier user-mode PIO player (IOPL ports, no driver) — how the DSP protocol was proven |
-| `deploy/` | ready-built `OWLMWDD.SYS`, `OWLPLAY.EXE`, the DSP image, and an install floppy |
+| `deploy/` | ready-built binaries (`OWLMWDD.SYS`, the VSD DLL, players, DSP image) and an install floppy |
 | `owlamp/` | OwlAmp work-in-progress (libmad) |
-| `docs/` | design (`OS2DRV.md`) and DSP init/mixer notes (`DSPINIT.md`) |
+| `docs/` | design (`OS2DRV.md`), DSP init/mixer notes (`DSPINIT.md`), the MMPM/VSD story (`MMPM.md`), MIDI port plan (`MIDI.md`) |
+
+## Beyond Mwave: porting other sound hardware to OS/2
+
+Could this help bring **Windows-only PC Card sound devices** to OS/2? Partly — and the reusable
+part is the larger part.
+
+What is **Mwave-specific** and does not transfer: the DSP firmware boot, the CDDAC ring, the
+SYN22K wavetable engine, and the port protocol at `0x4E30`. Any other card has its own hardware,
+so that layer is new work — the equivalent of our DSP reverse-engineering (done from the card's
+Windows driver or a datasheet).
+
+What **does** transfer is the whole OS/2-integration half, which is most of the effort once the
+hardware itself is understood:
+
+- **The VSD** (`owlvsd/`) is a generic bridge from OS/2's multimedia stack (MCI → MDM → mixer) to
+  a device node. Point its backend at a different driver and you inherit the Multimedia Player,
+  **system sounds** (including the resource-arbitration handling that was the system-sounds fix),
+  and the any-format PCM resampler for free.
+- **The PDD skeleton** — device header, IOCtl dispatch, INIT-time setup, and the sub-16&nbsp;MB
+  contiguous DMA buffer via the 16-bit `AllocPhys` DevHlp — is a ready template for any
+  bus-mastering card (ISA and PCMCIA buffers both land under 16&nbsp;MB this way).
+- **PC Card plumbing already exists**: OS/2's PCMCIA Card Services handle socket and resource
+  setup, and we've driven them before for the Cisco Aironet in
+  [AIROWL](https://github.com/csulaguy/airowl).
+- **The install + remote-test machinery** (the `CONFIG.SYS` surgery in `deploy/INSTALL.CMD`, the
+  `MMPM2.INI` VSD registration, the `remd`/`rem.py` harness) is card-agnostic.
+
+So OwlWave doubles as a **worked example of a complete, modern OS/2 audio driver**: for a new
+card, the hard remaining work is reverse-engineering *that card's* registers — the OS/2 side is a
+template to lift.
 
 ## Related
 
