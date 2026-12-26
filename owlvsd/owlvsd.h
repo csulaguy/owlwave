@@ -53,6 +53,7 @@ typedef struct _OWL_E_DCB {         /* extended device control block (packed) */
 #define VSD_PLAY               12
 #define VSD_RECORD             13
 #define VSD_READ               14
+#define VSD_LOAD               19
 #define VSD_SET                26
 #define VSD_QUERY              27
 #define VSD_DDCMD              31

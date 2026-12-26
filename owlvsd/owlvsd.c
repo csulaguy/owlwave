@@ -151,6 +151,30 @@ static void vlogs( const char *tag, const char *s )
     DosClose( h );
 }
 
+/* Read up to `max` unsigned decimal ints from C:\OWLWAVE\OWLVSD.CFG into v[],
+   returning the count parsed.  Any run of non-digits separates numbers.  Used by
+   VSD_RESOURCE so the resource-unit / class values it reports can be swept on the
+   box WITHOUT a reboot (each VSDEntry call re-reads the file).  Missing file or a
+   read error -> returns 0 and v[] is left as the caller's defaults. */
+static ULONG read_cfg_ints( ULONG *v, ULONG max )
+{
+    HFILE h; ULONG act, n = 0, i, cur = 0; int inNum = 0; UCHAR buf[96];
+    if( DosOpen( (PSZ)"C:\\OWLWAVE\\OWLVSD.CFG", &h, &act, 0L, FILE_NORMAL,
+                 OPEN_ACTION_OPEN_IF_EXISTS,
+                 OPEN_ACCESS_READONLY | OPEN_SHARE_DENYNONE, 0L ) )
+        return 0;
+    act = 0;
+    if( DosRead( h, buf, sizeof buf, &act ) ) act = 0;
+    DosClose( h );
+    for( i = 0; i < act && n < max; i++ ) {
+        UCHAR c = buf[i];
+        if( c >= '0' && c <= '9' ) { cur = cur * 10 + (ULONG)( c - '0' ); inNum = 1; }
+        else if( inNum ) { v[n++] = cur; cur = 0; inNum = 0; }
+    }
+    if( inNum && n < max ) v[n++] = cur;
+    return n;
+}
+
 #define DATATYPE_WAVEFORM  0x0001L   /* os2medef.h: WAVEFORM (PCM) stream data type */
 
 /* Map a PCM format to its MMPM WAVE_FORMAT_* subtype (os2medef.h): the SSM
@@ -363,6 +387,12 @@ static ULONG do_getdevcaps( OWLINST *in, ULONG ulFlags, PVOID pReq )
         p->bSupports[34] = 1;   /* DC_HASCONNECTOR        */
         p->bSupports[47] = 1;   /* DC_CAN_MIX             */
         p->bSupports[55] = 1;   /* DC_CANSTREAM           */
+        /* NOTE: system sounds are NOT a GETDEVCAPS problem. Proven 12/25 by a
+           byte-identical VSD trace vs. the working Sound Recorder up through
+           GETDEVCAPS; the divergence (RESTORE+stream vs. CLOSE) is decided above
+           us by MDM's resource arbitration, not by any capability bit. Earlier
+           DC_CANLOAD/HASPOSITION/HASLENGTH guesses here fixed nothing and broke
+           playback, so they are gone. The real fix lives in VSD_RESOURCE. */
     } else {                    /* waveaudio / sequencer / unknown: playback */
         p->bSupports[4]  = 1;   /* DC_HASAUDIOATTRIBUTES  */
         p->bSupports[11] = 1;   /* DC_CANPLAY             */
@@ -660,15 +690,71 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
     case VSD_GETDEVCAPS:
         return do_getdevcaps( in, ulFlags, pRequest );
 
-    case VSD_RESOURCE: {              /* MMPM resource mgr: we fill units+class */
+    case VSD_LOAD:                    /* MCI_LOAD a media element (the WAV file):
+                                         AUDIOMCD reads the file itself and streams
+                                         to us via DDCMD_WRITE, so just accept it -
+                                         this is the gate the WPS sound player hits
+                                         after we advertised DC_CANLOAD. */
+        vlog( "VSD_LOAD", ulFunc, ulFlags );
+        return VSDERR_SUCCESS;
+
+    case VSD_RESOURCE: {              /* MMPM resource arbitration.  The VSD reports
+                                         how many resource UNITS of which CLASS this
+                                         open consumes (vsdcmds.h); MDM subtracts that
+                                         from the device's pool (MMPM2.INI
+                                         RESOURCEUNITS / RESOURCECLASSES) and, for a
+                                         shareable open with no explicit acquire,
+                                         grants the instance only if the needed class
+                                         still has a free unit - otherwise MCI_PLAY
+                                         returns INSTANCE_INACTIVE (5034) and the sound
+                                         is silent.
+
+                                         Hard-won facts from the box (12/26, settled by
+                                         a reboot-free sweep via the cfg hook below):
+                                           - class 0 -> MCI_OPEN fails 5060
+                                             (MCIERR_INI_FILE).  NEVER report class 0.
+                                           - units=1,class=1 (our old value): MCI_OPEN
+                                             ok, but the open consumed the mixer's one
+                                             class-1 unit, so MDM had nothing left to
+                                             grant MCI_PLAY passively -> INSTANCE_INACTIVE
+                                             unless the caller did an explicit
+                                             MCI_ACQUIREDEVICE.  The WPS system-sound
+                                             player does NOT acquire, so sounds were
+                                             silent.
+                                           - **units=0, class=1: MCI_OPEN ok AND a
+                                             shareable open with NO acquire plays.**
+                                             Reporting 0 units consumed = the mixer is
+                                             infinitely shareable, so MDM auto-grants the
+                                             play.  Verified across all four open modes
+                                             (share/exclusive x acquire/none) -> rc 0.
+                                         That is the correct model for a shared system
+                                         mixer, and it matches what IBM's VSD effectively
+                                         does (its RESOURCE leaves units at 0).  The
+                                         (units,class) per device type stay overridable
+                                         live from C:\OWLWAVE\OWLVSD.CFG - six ints
+                                         "ampU ampC wavU wavC seqU seqC" - for any future
+                                         field tuning; a missing/short file falls back to
+                                         the baked defaults below (0,1 = the working
+                                         value).  in->devtype was classified at VSD_OPEN,
+                                         which the trace shows always precedes
+                                         VSD_RESOURCE (and in practice is always the
+                                         amp-mixer, devtype 9 - AUDIOMCD routes the wave
+                                         through the one mixer instance). */
         PVSD_RESOURCE_PARMS r = (PVSD_RESOURCE_PARMS)pRequest;
         if( r ) {
-            vlog( "RESIN", r->ulDevType, r->ulDataType );
-            vlog( "RESIN2", r->ulResUnits, r->ulClass );
-            r->ulResUnits = 1;       /* one active instance per open */
-            r->ulClass    = 1;       /* resource class (INI RESOURCECLASSES) */
+            ULONG cfg[6];
+            ULONG dt = in ? in->devtype : 0;
+            ULONG u = 0, cl = 1;
+            cfg[0] = 0; cfg[1] = 1; cfg[2] = 0; cfg[3] = 1; cfg[4] = 0; cfg[5] = 1;
+            read_cfg_ints( cfg, 6 );
+            if(      dt == VSD_DEVTYPE_WAVEAUDIO ) { u = cfg[2]; cl = cfg[3]; }
+            else if( dt == VSD_DEVTYPE_SEQUENCER ) { u = cfg[4]; cl = cfg[5]; }
+            else                                   { u = cfg[0]; cl = cfg[1]; }
+            vlog( "RESHVSD", (ULONG)in, dt );
+            r->ulResUnits = u;
+            r->ulClass    = cl;
+            vlog( "RESOUT", u, cl );
         }
-        vlog( "RESOURCE", 0, 0 );
         return VSDERR_SUCCESS;
     }
 
