@@ -83,6 +83,10 @@ static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
 static USHORT dev_unders( OWLINST *in );
 
+/* One MAXFILL-sized block of zeros the drain thread writes to the ring each idle tick
+   (see owl_drain_thread). Resident BSS, zeroed at dev_open. */
+static UCHAR g_silence[ 8192 ];
+
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
 {
@@ -190,6 +194,7 @@ static ULONG dev_open( OWLINST *in )
     in->fifoSize = OWL_FIFO_SIZE;
     in->fHead = in->fTail = 0;
     in->eos = 0; in->hev = 0; in->htim = 0; in->tid = 0;
+    owl_memset( g_silence, 0, sizeof g_silence );   /* idle-tick silence block */
     if( DosAllocMem( (PPVOID)&in->fifo, in->fifoSize,
                      PAG_COMMIT | PAG_READ | PAG_WRITE ) )
         in->fifo = 0;
@@ -257,23 +262,6 @@ static void dev_volume( OWLINST *in, ULONG pct )
     DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_VOLUME, &x, sizeof x, &plen,
                  0L, 0L, &dlen );
     in->volume = pct;
-}
-
-/* Zero the WHOLE DSP ring via the driver.  owl_pcm_write only ever fills the gap
-   ahead of the free-running CDDAC read pointer (paced, capped at MAXFILL), so feeding
-   zeros through it cannot guarantee the entire ring is silent - whatever the DAC loops
-   onto after our feed stops may still be stale samples (the tail thrash).  The driver's
-   owl_pcm_silence() writes zeros across the entire ring + mirror in one shot, which is
-   exactly what clears it (the same reset OwlAmp's open does).  Pass a real parm block so
-   the driver's mw_base read is on valid memory. */
-static void dev_silence( OWLINST *in )
-{
-    MWDD_XFER x;
-    ULONG plen = sizeof x, dlen = 0;
-    if( !in->opened ) return;
-    x.base = MWDD_IOBASE; x.addr = 0; x.count = 0;
-    DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_SILENCE, &x, sizeof x, &plen,
-                 0L, 0L, &dlen );
 }
 
 /* diag: read OWLMW$'s near-empty (underrun) counter so we can see if the DSP ring is
@@ -464,28 +452,12 @@ static void sink_pcm( OWLINST *in, UCHAR *buf, ULONG n )
     else                      drain_dsp( in, buf, n );
 }
 
-/* At end-of-stream, append a silent tail straight into the FIFO (behind the real
-   data) so the drain thread plays real -> silence with NO gap, whatever the tick
-   timing. This is what actually kills the tail thrash: the MCD reports the last
-   buffer done at once and tears the stream down while audio is still queued, and in
-   the moment the real data runs out the ~0.07 s ring would otherwise loop its tail
-   until close. Enough zeros to overrun the ring a few times over. */
-static void pad_silence( OWLINST *in, ULONG nbytes )
-{
-    UCHAR z[2048];
-    owl_memset( z, 0, sizeof z );
-    while( nbytes ) {
-        ULONG c = nbytes < sizeof z ? nbytes : sizeof z;
-        sink_pcm( in, z, c );
-        nbytes -= c;
-    }
-}
-
 /* Drain thread: woken every ~1 tick by the DosStartTimer event sem, it tops up the
    DSP ring from the FIFO until the ring is full, then blocks on the sem again (zero
    CPU). The timer clock - not a spin or DosSleep jitter - paces the feed, so the
-   ~0.07 s ring stays topped up while the converter still gets the CPU. On end-of-
-   stream (in->eos, FIFO empty) it flushes a silence tail once. Single consumer of
+   ~0.07 s ring stays topped up while the converter still gets the CPU. When the FIFO is
+   empty it writes one block of silence per tick instead, so the ring never goes stale and
+   the CDDAC DPTR keeps getting folded back into range (no tail thrash). Single consumer of
    fTail. Exits when in->run clears (dev_close posts the sem to wake it). */
 static void APIENTRY owl_drain_thread( ULONG arg )
 {
@@ -501,7 +473,21 @@ static void APIENTRY owl_drain_thread( ULONG arg )
             ULONG used = fifo_used( in );
             ULONG toEnd, c, got = 0;
             if( !used ) {
-                if( in->eos ) { dev_silence( in ); in->eos = 0; }
+                /* No real data this tick: write ONE block of silence to the ring and
+                   wait for the next tick. This is the fix for the tail thrash. The
+                   CDDAC000 read pointer free-runs forever; every owl_pcm_write folds it
+                   back into the ring (owlpcm.c). Stop calling it when the stream ends and
+                   the DPTR runs off the end of the buffer - the DAC reads whatever DSP
+                   memory lies past the ring = thrash. Zeroing the ring can't help once
+                   the pointer has left it. So we never stop feeding: real data when we
+                   have it, silence when we don't, which keeps the DPTR folded and the
+                   ring zeroed (exactly why OwlAmp, which never stops feeding, is clean).
+                   One DosWrite, not drain_dsp - we must not block/spin the feed here. */
+                if( in->opened ) {
+                    ULONG sg = 0;
+                    DosWrite( in->hdev, g_silence, sizeof g_silence, &sg );
+                }
+                in->eos = 0;
                 break;                         /* FIFO empty */
             }
             toEnd = in->fifoSize - in->fTail;
@@ -610,10 +596,10 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
             write_pcm( in, p, bytes );
             off = bytes;
         }
-        /* End-of-stream: append a silent tail right behind the real data so the ring
-           transitions real -> silence seamlessly (no underrun loop/thrash at the
-           tail), then flag eos as a backstop flush once the FIFO empties. */
-        if( in->opened && w->fEOS ) { pad_silence( in, 48L * 1024L ); in->eos = 1; }
+        /* End-of-stream: just flag it. The drain thread already feeds silence the moment
+           the FIFO empties (keeping the DPTR folded), so the real tail plays out and the
+           ring goes quiet with no gap - no explicit silence tail needed here. */
+        if( in->opened && w->fEOS ) in->eos = 1;
         vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
