@@ -84,10 +84,12 @@ static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
 static USHORT dev_unders( OWLINST *in );
 
-/* Is CDDAC000's DAC input currently connected (FIRSTDAC=vgpc)? We empty it at end of
-   stream (clean stop, no tail thrash) and reconnect on the next write. Shared across
-   instances - there is one DAC. */
-static int g_dac_on = 0;
+/* The DSP's DAC input is a single global resource (one DAC).  We empty it at end of
+   stream / on STOP for a clean stop (no tail thrash), but we no longer track or
+   reconnect it here: this DLL's data is per-process, so a flag set in the player's
+   process can't be cleared by a system sound playing in PMSHELL, and vice-versa.
+   Reconnection now lives in the driver (owlpcm.c owl_pcm_write), which is the one
+   place the state is truly global and covers direct OWLMW$ players too. */
 
 /* Logging.  OFF by default and COMPILED OUT: vlog/vlogs become no-ops and the
    per-buffer data-path calls are dead-code-eliminated, so the shipped DLL never
@@ -675,8 +677,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
            report the full input size back. */
         if( in->active && !in->opened ) dev_open( in );  /* lazy boot on 1st data */
         if( in->opened && p && bytes ) {
-            if( !g_dac_on ) { dev_dac( in, 1 ); g_dac_on = 1; }  /* reconnect for this stream */
-            write_pcm( in, p, bytes );
+            write_pcm( in, p, bytes );   /* the driver reconnects the DAC on the write */
             off = bytes;
         }
         /* End-of-stream: empty CDDAC000's DAC input list at once. With no input the DAC
@@ -688,8 +689,8 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
            and fed from the ring thrashed - emptying just the input does neither. */
         if( in->opened && w->fEOS ) {
             in->eos = 1;
-            dev_dac( in, 0 );                /* FIRSTDAC = 0: DAC input empty -> silence */
-            g_dac_on = 0;
+            dev_dac( in, 0 );                /* FIRSTDAC = 0: clean stop; the driver
+                                                reconnects on the next stream's write */
         }
 #if OWL_LOG
         if( g_log >= 2 ) vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
@@ -722,7 +723,7 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
            arrives.  This ordering matters because the MCD sends STOP then START after
            EOS - reconnecting on START with no data would re-thrash the stale ring. */
         if( k->ulCmd == DDCMD_STOP || k->ulCmd == DDCMD_PAUSE ) {
-            if( in->opened && g_dac_on ) { dev_dac( in, 0 ); g_dac_on = 0; }
+            if( in->opened ) dev_dac( in, 0 );   /* driver reconnects on next write */
         }
 #if OWL_LOG
         vlog( "DDCMD_CTL", k->ulCmd, 0 );

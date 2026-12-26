@@ -1,0 +1,19 @@
+OWLMWDD-L3.SYS  --  EXPERIMENTAL driver variant (optional)
+==========================================================
+
+Same driver as OWLMWDD.SYS, but built with a LEVEL-3 device header + CAP_SHUTDOWN
+so OS/2 sends it an RP_SHUTDOWN at system shutdown; the driver uses that to silence
+the Mwave DSP, which stops the brief audio "drone" you may hear after the shutdown
+sound plays.
+
+Why it is separate: promoting the header to level 3 changes HOW the driver loads,
+and that has NOT yet been confirmed to boot on real hardware. The shipped
+OWLMWDD.SYS is the safe level-1 build.
+
+To try it:
+    copy OWLMWDD-L3.SYS over OWLMWDD.SYS in your install dir, reboot.
+If OWLMW$ fails to load (no sound, driver-load error at boot), put the normal
+OWLMWDD.SYS back and reboot. The audio fixes are identical in both; only the
+shutdown-silence behavior differs.
+
+Build from source: SHUTDOWN=1 ./build.sh  (see dd/header.c, dd/build.sh).

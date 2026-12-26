@@ -158,6 +158,11 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         dma_mask();
         hw_reset_halted();
         owl_bootrc = OWLB_NOSTART;
+        owl_pcm_shutdown();      /* g_up=0: with the open ref-count a system sound can
+                                    now JOIN the device while owlsyn/owlmidi hold it;
+                                    clearing g_up makes owl_pcm_write() discard that
+                                    sound's PCM and owl_pcm_dac() no-op, instead of
+                                    scribbling PCM-image writes into the synth image */
         break;
     case MWDD_START: hw_start(); break;
     default: rp->header.status |= RPERR_COMMAND;

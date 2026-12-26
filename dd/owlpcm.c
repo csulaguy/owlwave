@@ -22,6 +22,10 @@ static USHORT g_ring, g_ringsz, g_half, g_vgpc;
 static USHORT g_w;             /* write offset into the ring (bytes, 0..g_half) */
 static USHORT g_unders = 0;    /* diag: times a write found the ring near-empty */
 static int    g_up = 0;        /* DSP booted and ring ready */
+static int    g_dac = 0;       /* CDDAC DAC input connected (FIRSTDAC != 0)? GLOBAL
+                                  to the DSP - only the driver can track it correctly,
+                                  since the VSD instance that empties it lives in a
+                                  different process from the one that must refill */
 static USHORT z[256];          /* zero block for silence (resident BSS) */
 static USHORT g_vol = 0x7fff;  /* MUTEVGPC Q15 gain; persists across stop/boot */
 
@@ -81,7 +85,11 @@ USHORT owl_pcm_unders( void ) { return g_unders; }
    FIRSTDAC = vgpc reconnects it for the next stream. */
 void owl_pcm_dac( USHORT on )
 {
+    if( !g_up ) return;        /* no PCM image loaded (e.g. MIDI/synth holds the DSP
+                                  after MWDD_RESET): writing FIRSTDAC into a foreign
+                                  image corrupts it.  Also keeps g_dac honest. */
     hw_dwr( (USHORT)SYM_MWBI0401_FIRSTDAC, on ? g_vgpc : 0 );
+    g_dac = on ? 1 : 0;
 }
 
 /* output is going away (close): stop accepting PCM until the next boot */
@@ -89,6 +97,7 @@ void owl_pcm_shutdown( void )
 {
     g_up = 0;
     g_w = 0;
+    g_dac = 0;
 }
 
 /* write 44.1 kHz 16-bit stereo PCM; returns bytes consumed (0 = ring full) */
@@ -98,6 +107,14 @@ USHORT owl_pcm_write( UCHAR __far *buf, USHORT len )
     long   freeb;
 
     if( !g_up ) return len;        /* no DSP: discard so the caller completes */
+
+    /* Reconnect the DAC input if a previous stream's stop/EOS left it empty
+       (FIRSTDAC=0).  The DAC state is global to the DSP, but the VSD that emptied it
+       runs in another process, so its per-process flag can't turn it back on for the
+       next writer - and a direct OWLMW$ player (OwlAmp owlwave=1) never touches
+       FIRSTDAC at all.  Doing it here covers both.  Before the DPTR math, since a
+       disconnected DAC can leave the read pointer parked. */
+    if( len && !g_dac ) owl_pcm_dac( 1 );
 
     /* locate the CDDAC000 read pointer (DPTR); it never wraps, so fold it back
        into [0, g_half) the same way mwplay does */
