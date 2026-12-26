@@ -220,6 +220,15 @@ VOID Strategy( REQP_ANY FAR *rp )
         break;
     case RP_IOCTL:  StratIOCtl( (REQP_IOCTL FAR *)rp ); break;
     case RP_WRITE:  StratWrite( (REQP_RWV FAR *)rp ); break;
+    case RP_SHUTDOWN:
+        /* System shutting down (enabled by the level-3 header + CAP_SHUTDOWN in
+           header.c).  Silence the DSP so it can't be left clocking the ring tail -
+           the drone heard after the WPS shutdown sound.  Shutdown arrives in two
+           phases; stopping is idempotent, so we do it on either.  Port I/O only,
+           which is safe at shutdown time. */
+        if( owl_bootrc == OWLB_OK ) owl_dsp_stop();
+        rp->header.status |= RPDONE;
+        break;
     default:        rp->header.status = RPERR_COMMAND | RPDONE;
     }
 }
