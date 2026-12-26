@@ -132,6 +132,7 @@ install** — no hunting down IBM's drivers first.
 | `mwplay.c`, `mwio.*` | the earlier user-mode PIO player (IOPL ports, no driver) — how the DSP protocol was proven |
 | `deploy/` | ready-built binaries (`OWLMWDD.SYS`, the VSD DLL, players, DSP image) and an install floppy |
 | `owlamp/` | OwlAmp work-in-progress (libmad) |
+| [`remd/`](remd/README.md) | **test tool, not part of the driver** — a tiny OS/2 remote-command + FTP server for pushing/pulling files to the test ThinkPad while iterating. **Zero security, on purpose** (see its README); isolated lab LAN only, never in a shipping install |
 | `docs/` | design (`OS2DRV.md`), DSP init/mixer notes (`DSPINIT.md`), the MMPM/VSD story (`MMPM.md`), MIDI port plan (`MIDI.md`) |
 
 ## Beyond Mwave: porting other sound hardware to OS/2

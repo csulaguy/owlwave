@@ -89,6 +89,28 @@ static USHORT dev_unders( OWLINST *in );
    instances - there is one DAC. */
 static int g_dac_on = 0;
 
+/* Logging.  OFF by default and COMPILED OUT: vlog/vlogs become no-ops and the
+   per-buffer data-path calls are dead-code-eliminated, so the shipped DLL never
+   opens, seeks, writes OR even *tries* to open the log - no disk I/O and no CPU on
+   the audio thread at all (a read-only log file would otherwise make vlog's DosOpen
+   fail ~129x/second, which still burns cycles).
+   The data path used to emit 3 lines per 4 KB buffer = ~129 synchronous
+   DosOpen+seek+DosWrite+DosClose per second on the SSM feed thread - that is what
+   thrashed the drive the whole time audio played.
+   To debug in the field, rebuild with -DOWL_LOG=1 (build.sh: LOG=1 ./build.sh) and
+   put a 7th int in C:\OWLWAVE\OWLVSD.CFG: 0 = silent, 1 = control path only
+   (open/resource/close/FEEDER/FEEDTRC - safe during playback), >=2 = include every
+   DDCMD_WRITE.  The level is read once (log_init), never on the hot path. */
+#ifndef OWL_LOG
+#define OWL_LOG 0
+#endif
+#if OWL_LOG
+static ULONG g_log      = 0;
+static int   g_log_init = 0;
+#else
+#define g_log 0              /* makes "if( g_log >= 2 )" dead code the compiler drops */
+#endif
+
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
 {
@@ -103,6 +125,10 @@ static void owl_memcpy( void *d, const void *s, ULONG n )
 }
 
 /* append "tag hhhhhhhh hhhhhhhh\n" to C:\OWLWAVE\OWLVSD.LOG (best-effort) */
+#if !OWL_LOG
+static void vlog( const char *tag, ULONG a, ULONG b ) { (void)tag; (void)a; (void)b; }
+static void vlogs( const char *tag, const char *s )   { (void)tag; (void)s; }
+#else
 static void vlog( const char *tag, ULONG a, ULONG b )
 {
     static const char hexd[] = "0123456789abcdef";
@@ -112,6 +138,7 @@ static void vlog( const char *tag, ULONG a, ULONG b )
     ULONG  i = 0, j;
     const char *t = tag;
 
+    if( !g_log ) return;
     while( *t && i < 24 ) line[i++] = *t++;
     line[i++] = ' ';
     for( j = 0; j < 8; j++ ) line[i++] = hexd[ (a >> ((7-j)*4)) & 0xf ];
@@ -137,6 +164,7 @@ static void vlogs( const char *tag, const char *s )
     ULONG  i = 0;
     const char *t = tag;
 
+    if( !g_log ) return;
     if( !s ) s = "(null)";
     while( *t && i < 16 ) line[i++] = *t++;
     line[i++] = ' ';
@@ -150,6 +178,7 @@ static void vlogs( const char *tag, const char *s )
     DosWrite( h, line, i, &act );
     DosClose( h );
 }
+#endif /* OWL_LOG */
 
 /* Read up to `max` unsigned decimal ints from C:\OWLWAVE\OWLVSD.CFG into v[],
    returning the count parsed.  Any run of non-digits separates numbers.  Used by
@@ -174,6 +203,23 @@ static ULONG read_cfg_ints( ULONG *v, ULONG max )
     if( inNum && n < max ) v[n++] = cur;
     return n;
 }
+
+/* Read the logging level ONCE from OWLVSD.CFG's 7th int and latch it into g_log.
+   Called at the top of every VSDEntry but does its single disk read only the first
+   time, so the hot data path never re-opens the cfg.  Layout stays
+   "ampU ampC wavU wavC seqU seqC [logLevel]"; a missing 7th int (or no file) leaves
+   logging off - the correct default for the shipped release. */
+#if OWL_LOG
+static void log_init( void )
+{
+    ULONG cfg[7];
+    if( g_log_init ) return;
+    g_log_init = 1;
+    cfg[6] = 0;                     /* default: silent */
+    read_cfg_ints( cfg, 7 );
+    g_log = cfg[6];
+}
+#endif
 
 #define DATATYPE_WAVEFORM  0x0001L   /* os2medef.h: WAVEFORM (PCM) stream data type */
 
@@ -225,20 +271,27 @@ static ULONG dev_open( OWLINST *in )
                      PAG_COMMIT | PAG_READ | PAG_WRITE ) )
         in->fifo = 0;
     if( in->fifo ) {
+        ULONG trc = 0xffffffffL;           /* DosCreateThread rc; stays ~0 if we
+                                              never reached the call (sem/timer failed) */
         in->run = 1;
         if( DosCreateEventSem( 0, &in->hev, 0, FALSE ) )
             in->hev = 0;
         if( in->hev && DosStartTimer( 16L, (HSEM)in->hev, &in->htim ) )
             in->htim = 0;
-        if( in->hev && in->htim &&
-            DosCreateThread( &in->tid, (PFNTHREAD)owl_drain_thread,
-                             (ULONG)in, 2 /*STACK_COMMITTED*/, 0x8000L ) == 0 ) {
+        if( in->hev && in->htim )
+            trc = DosCreateThread( &in->tid, (PFNTHREAD)owl_drain_thread,
+                                   (ULONG)in, 2 /*STACK_COMMITTED*/, 0x8000L );
+        if( in->hev && in->htim && trc == 0 ) {
             /* feeder up: FIFO + repeating timer + thread */
         } else {
             in->tid = 0; in->run = 0;          /* inline-drain fallback */
             if( in->htim ) { DosStopTimer( in->htim ); in->htim = 0; }
             if( in->hev )  { DosCloseEventSem( in->hev ); in->hev = 0; }
         }
+        /* diag (logging on only): why inline vs thread - rc 0xffffffff means the
+           event-sem or timer failed before the thread call, else it is the
+           DosCreateThread rc itself.  The 755 showed tid 0 on every open. */
+        vlog( "FEEDTRC", trc, (ULONG)in->hev );
     }
     vlog( "FEEDER", (ULONG)in->tid, (ULONG)in->fifo );   /* diag: thread mode vs inline */
     return VSDERR_SUCCESS;
@@ -638,7 +691,9 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
             dev_dac( in, 0 );                /* FIRSTDAC = 0: DAC input empty -> silence */
             g_dac_on = 0;
         }
-        vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
+#if OWL_LOG
+        if( g_log >= 2 ) vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
+#endif
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )
                               / ( in->rate * in->chan * ( in->bits / 8 ) );
@@ -652,7 +707,9 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
             m.ulStreamTime = in->streamTime;
             SpiSendMsg( in->hStream, in->hid, SHC_REPORT_INT, &m );
         }
-        vlog( "DDCMD_WRITE", bytes, off );
+#if OWL_LOG
+        if( g_log >= 2 ) vlog( "DDCMD_WRITE", bytes, off );
+#endif
         return VSDERR_SUCCESS;
     }
     case DDCMD_CONTROL: {
@@ -681,8 +738,14 @@ ULONG APIENTRY VSDEntry( HVSD hvsd, ULONG ulFunc, ULONG ulFlags, PVOID pRequest 
 {
     OWLINST *in = (OWLINST *)hvsd;
 
-    vlog( "ENTER", ulFunc, ulFlags );   /* trace every call so a failing open
-                                           shows the exact last command reached */
+#if OWL_LOG
+    log_init();                         /* latch g_log from the cfg on the first call */
+    /* Trace each call so a failing open shows the last command reached - but NOT the
+       per-buffer VSD_DDCMD unless deep logging (>=2) is on, since that fires ~43x/s
+       per stream and its disk writes are what thrashed the drive during playback. */
+    if( g_log >= 2 || ulFunc != VSD_DDCMD )
+        vlog( "ENTER", ulFunc, ulFlags );
+#endif
     switch( ulFunc ) {
     case VSD_OPEN:
         return do_open( ulFlags, pRequest );
