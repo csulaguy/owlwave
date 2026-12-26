@@ -109,6 +109,11 @@ competent hands can of course just drop the files in and edit `CONFIG.SYS`/`MMPM
 
 ## Download
 
+**One file:** [`releases/OWLWAVE.EXE`](https://github.com/csulaguy/owlwave/raw/main/releases/OWLWAVE.EXE)
+— a self-extracting installer (OS/2) carrying the whole stack: driver, VSD, players, DSP images,
+`INSTALL.CMD`, and IBM's 569 samples. On the ThinkPad: run `OWLWAVE.EXE`, then `INSTALL`, then
+reboot. *(v0.1 pre-release — built and archive-verified; not yet run on real hardware.)*
+
 Prebuilt binaries live in [`deploy/`](deploy/): the driver (`OWLMWDD.SYS`), the VSD DLL
 (`OWLMWVSD.DLL`), the players (`OWLPLAY.EXE`, `OWLMIDI.EXE`, `OWLMSEQ.EXE`), the DSP image, IBM's
 569 instrument samples in `deploy/SAMPLES/`, and a bootable install floppy (`owlwave.img`).
