@@ -86,6 +86,7 @@ static USHORT dev_unders( OWLINST *in );
 /* One MAXFILL-sized block of zeros the drain thread writes to the ring each idle tick
    (see owl_drain_thread). Resident BSS, zeroed at dev_open. */
 static UCHAR g_silence[ 8192 ];
+static int   g_idlemark;   /* diag: log the idle-silence feed once per idle transition */
 
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
@@ -189,6 +190,7 @@ static ULONG dev_open( OWLINST *in )
                  OPEN_ACCESS_READWRITE | OPEN_SHARE_DENYNONE, 0L ) )
         return VSDERR_NO_DEVICE_DRIVER;
     in->opened = 1;
+    vlog( "BUILD_VSP", 0x5650L, 0 );   /* build stamp: proves which VSD the box loaded */
     /* Bring up the host FIFO + timer-paced drain thread. If any step fails, write_pcm
        falls back to draining inline on the SSM thread (fine for short sounds). */
     in->fifoSize = OWL_FIFO_SIZE;
@@ -486,10 +488,12 @@ static void APIENTRY owl_drain_thread( ULONG arg )
                 if( in->opened ) {
                     ULONG sg = 0;
                     DosWrite( in->hdev, g_silence, sizeof g_silence, &sg );
+                    if( !g_idlemark ) { vlog( "IDLEFEED", sg, 0 ); g_idlemark = 1; }
                 }
                 in->eos = 0;
                 break;                         /* FIFO empty */
             }
+            g_idlemark = 0;                    /* real data flowing again */
             toEnd = in->fifoSize - in->fTail;
             c = ( used < toEnd ) ? used : toEnd;
             if( DosWrite( in->hdev, in->fifo + in->fTail, c, &got ) ) break;
