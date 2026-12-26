@@ -714,7 +714,19 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
     }
     case DDCMD_CONTROL: {
         PDDCMDCONTROL k = (PDDCMDCONTROL)pReq;
+        /* STOP/PAUSE must actually silence now - they used to be ignored, so a stream
+           stopped without a final fEOS kept the DSP clocking the ring (drone) until the
+           device closed.  Empty CDDAC's DAC input immediately (FIRSTDAC=0), the same
+           clean stop the end-of-stream path uses.  START/RESUME deliberately do NOT
+           reconnect the DAC here: the next DDCMD_WRITE reconnects it when real PCM
+           arrives.  This ordering matters because the MCD sends STOP then START after
+           EOS - reconnecting on START with no data would re-thrash the stale ring. */
+        if( k->ulCmd == DDCMD_STOP || k->ulCmd == DDCMD_PAUSE ) {
+            if( in->opened && g_dac_on ) { dev_dac( in, 0 ); g_dac_on = 0; }
+        }
+#if OWL_LOG
         vlog( "DDCMD_CTL", k->ulCmd, 0 );
+#endif
         return VSDERR_SUCCESS;
     }
     case DDCMD_STATUS: {

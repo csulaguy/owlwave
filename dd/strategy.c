@@ -20,6 +20,19 @@ USHORT mw_base = 0x4e30;       /* Mwave I/O base */
 static int    owl_bootrc = OWLB_NOFW;   /* last owl_boot_dsp() result */
 static USHORT owl_boots  = 0;           /* count of full DSP (re)boots since load */
 
+/* Open reference count.  OWLMW$ is one shared output: the DSP's single CDDAC ring.
+   Every opener (an MMPM app via the VSD, a direct player such as OwlAmp, owlmidi's
+   PCM path) gets its own handle, but they all feed the one ring.  The DSP must be
+   started on the FIRST open (0->1) and stopped only on the LAST close (1->0).
+   Starting/stopping per-handle was the "a system sound kills the song" bug: when a
+   short sound opened then closed over a playing stream, its RP_CLOSE ran
+   owl_dsp_stop() -> g_up=0, after which owl_pcm_write() silently discarded the
+   survivor's PCM forever, and a later RP_OPEN reset the ring write pointer under it.
+   (Concurrent writers still interleave in the one ring - that needs the VSD mixer -
+   but with the count the survivor is no longer killed; it recovers on its next
+   write.) */
+static int    owl_opens  = 0;
+
 USHORT hw_ctrl( void ) { return inpw( mw_base + MW_CTRL ); }
 
 /* D-store block transfer through the ports (DOSXAPI seg 12 protocol) */
@@ -172,9 +185,12 @@ VOID Strategy( REQP_ANY FAR *rp )
     switch( rp->header.command ) {
     case RP_INIT:   StratInit( (REQP_INIT FAR *)rp ); break;
     case RP_OPEN:
-        /* first open boots the DSP (board is live by now; retry until it comes
-           up); later opens just re-link the playback task (instant restart) */
-        if( owl_fw_ok ) {
+        /* Only the FIRST open touches the DSP.  First open boots it (board is live
+           by now; retry until it comes up) or, if it is already booted, re-arms the
+           stream.  Any additional open just joins the shared ring - it must NOT call
+           owl_dsp_start(), which would reset the ring write pointer out from under a
+           stream that is already playing. */
+        if( owl_opens == 0 && owl_fw_ok ) {
             /* if the DSP was up but lost its state (APM resume), force a reload */
             if( owl_bootrc == OWLB_OK && !owl_dsp_alive() ) owl_bootrc = OWLB_NOSTART;
             if( owl_bootrc != OWLB_OK ) {
@@ -189,12 +205,17 @@ VOID Strategy( REQP_ANY FAR *rp )
                 owl_dsp_start();
             }
         }
+        owl_opens++;
         rp->header.status |= RPDONE;
         break;
     case RP_CLOSE:
-        /* stop cleanly without a full re-boot: unlink the playback task so the
-           DAC stops, but leave the DSP booted for an instant restart */
-        if( owl_bootrc == OWLB_OK ) owl_dsp_stop();
+        /* Only the LAST close stops the DSP.  While any other handle is still open,
+           the ring must keep running for it - stopping here was what killed a playing
+           stream when a short sound closed over it.  On the last close, stop cleanly
+           without a full re-boot: empty the DAC input so the codec goes silent, but
+           leave the DSP booted for an instant restart on the next open. */
+        if( owl_opens > 0 ) owl_opens--;
+        if( owl_opens == 0 && owl_bootrc == OWLB_OK ) owl_dsp_stop();
         rp->header.status |= RPDONE;
         break;
     case RP_IOCTL:  StratIOCtl( (REQP_IOCTL FAR *)rp ); break;
