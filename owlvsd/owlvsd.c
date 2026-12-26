@@ -31,6 +31,7 @@
 #define MWDD_STATUS   0x09
 #define MWDD_VOLUME   0x0a
 #define MWDD_SILENCE  0x0f
+#define MWDD_DAC      0x10
 /* Mwave I/O base.  OWLMW$ overwrites its internal mw_base with x.base on every
    non-DMA ioctl, so a 0 here would make it drive port 0x0000 and the reset/
    volume would miss the hardware entirely (DSP never halts -> stuck tone).
@@ -83,10 +84,10 @@ static void APIENTRY owl_drain_thread( ULONG arg );
 static ULONG fifo_used( OWLINST *in );
 static USHORT dev_unders( OWLINST *in );
 
-/* One MAXFILL-sized block of zeros the drain thread writes to the ring each idle tick
-   (see owl_drain_thread). Resident BSS, zeroed at dev_open. */
-static UCHAR g_silence[ 8192 ];
-static int   g_idlemark;   /* diag: log the idle-silence feed once per idle transition */
+/* Is CDDAC000's DAC input currently connected (FIRSTDAC=vgpc)? We empty it at end of
+   stream (clean stop, no tail thrash) and reconnect on the next write. Shared across
+   instances - there is one DAC. */
+static int g_dac_on = 0;
 
 /* ---- tiny CRT-free helpers ---- */
 static void owl_memset( void *p, int v, ULONG n )
@@ -190,13 +191,12 @@ static ULONG dev_open( OWLINST *in )
                  OPEN_ACCESS_READWRITE | OPEN_SHARE_DENYNONE, 0L ) )
         return VSDERR_NO_DEVICE_DRIVER;
     in->opened = 1;
-    vlog( "BUILD_VSP", 0x5650L, 0 );   /* build stamp: proves which VSD the box loaded */
+    vlog( "BUILD_VSQ", 0x5651L, 0 );   /* build stamp: proves which VSD the box loaded */
     /* Bring up the host FIFO + timer-paced drain thread. If any step fails, write_pcm
        falls back to draining inline on the SSM thread (fine for short sounds). */
     in->fifoSize = OWL_FIFO_SIZE;
     in->fHead = in->fTail = 0;
     in->eos = 0; in->hev = 0; in->htim = 0; in->tid = 0;
-    owl_memset( g_silence, 0, sizeof g_silence );   /* idle-tick silence block */
     if( DosAllocMem( (PPVOID)&in->fifo, in->fifoSize,
                      PAG_COMMIT | PAG_READ | PAG_WRITE ) )
         in->fifo = 0;
@@ -216,6 +216,7 @@ static ULONG dev_open( OWLINST *in )
             if( in->hev )  { DosCloseEventSem( in->hev ); in->hev = 0; }
         }
     }
+    vlog( "FEEDER", (ULONG)in->tid, (ULONG)in->fifo );   /* diag: thread mode vs inline */
     return VSDERR_SUCCESS;
 }
 
@@ -264,6 +265,19 @@ static void dev_volume( OWLINST *in, ULONG pct )
     DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_VOLUME, &x, sizeof x, &plen,
                  0L, 0L, &dlen );
     in->volume = pct;
+}
+
+/* Connect (on=1) or empty (on=0) CDDAC000's DAC input list via OWLMW$. Emptying it at
+   end of stream is the clean stop ported from the Linux driver: the DAC task keeps
+   running but has no input, so it clocks silence to the codec no matter what is in the
+   ring or where the free-running DPTR wandered - which is what the tail thrash was. */
+static void dev_dac( OWLINST *in, USHORT on )
+{
+    MWDD_XFER x;
+    ULONG plen = sizeof x, dlen = 0;
+    if( !in->opened ) return;
+    x.base = MWDD_IOBASE; x.addr = 0; x.count = on;
+    DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_DAC, &x, sizeof x, &plen, 0L, 0L, &dlen );
 }
 
 /* diag: read OWLMW$'s near-empty (underrun) counter so we can see if the DSP ring is
@@ -474,26 +488,7 @@ static void APIENTRY owl_drain_thread( ULONG arg )
         for( ;; ) {                            /* top the ring up, then wait again */
             ULONG used = fifo_used( in );
             ULONG toEnd, c, got = 0;
-            if( !used ) {
-                /* No real data this tick: write ONE block of silence to the ring and
-                   wait for the next tick. This is the fix for the tail thrash. The
-                   CDDAC000 read pointer free-runs forever; every owl_pcm_write folds it
-                   back into the ring (owlpcm.c). Stop calling it when the stream ends and
-                   the DPTR runs off the end of the buffer - the DAC reads whatever DSP
-                   memory lies past the ring = thrash. Zeroing the ring can't help once
-                   the pointer has left it. So we never stop feeding: real data when we
-                   have it, silence when we don't, which keeps the DPTR folded and the
-                   ring zeroed (exactly why OwlAmp, which never stops feeding, is clean).
-                   One DosWrite, not drain_dsp - we must not block/spin the feed here. */
-                if( in->opened ) {
-                    ULONG sg = 0;
-                    DosWrite( in->hdev, g_silence, sizeof g_silence, &sg );
-                    if( !g_idlemark ) { vlog( "IDLEFEED", sg, 0 ); g_idlemark = 1; }
-                }
-                in->eos = 0;
-                break;                         /* FIFO empty */
-            }
-            g_idlemark = 0;                    /* real data flowing again */
+            if( !used ) { in->eos = 0; break; }   /* FIFO empty: wait for the next tick */
             toEnd = in->fifoSize - in->fTail;
             c = ( used < toEnd ) ? used : toEnd;
             if( DosWrite( in->hdev, in->fifo + in->fTail, c, &got ) ) break;
@@ -597,13 +592,22 @@ static ULONG do_ddcmd( OWLINST *in, PVOID pReq )
            report the full input size back. */
         if( in->active && !in->opened ) dev_open( in );  /* lazy boot on 1st data */
         if( in->opened && p && bytes ) {
+            if( !g_dac_on ) { dev_dac( in, 1 ); g_dac_on = 1; }  /* reconnect for this stream */
             write_pcm( in, p, bytes );
             off = bytes;
         }
-        /* End-of-stream: just flag it. The drain thread already feeds silence the moment
-           the FIFO empties (keeping the DPTR folded), so the real tail plays out and the
-           ring goes quiet with no gap - no explicit silence tail needed here. */
-        if( in->opened && w->fEOS ) in->eos = 1;
+        /* End-of-stream: empty CDDAC000's DAC input list at once. With no input the DAC
+           task clocks silence to the codec regardless of the ring contents or where the
+           free-running DPTR went - the clean stop ported from the Linux driver
+           (mwplay.c: FIRSTDAC=0 at end). Doing it immediately leaves no gap for the DPTR
+           to run off and thrash; the cost is only the ring's last ~70 ms being clipped,
+           far better than the thrash. Unlinking the whole task droned; leaving it linked
+           and fed from the ring thrashed - emptying just the input does neither. */
+        if( in->opened && w->fEOS ) {
+            in->eos = 1;
+            dev_dac( in, 0 );                /* FIRSTDAC = 0: DAC input empty -> silence */
+            g_dac_on = 0;
+        }
         vlog( "DDCMD_WRITE_EOS", bytes, w->fEOS );
         if( in->rate && in->chan && in->bits )
             in->streamTime += ( off * 1000 )

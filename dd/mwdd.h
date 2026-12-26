@@ -35,6 +35,7 @@
 #define MWDD_DMAREAD  0x0d  /* parm -> MWDD_DMAXFER, data <- len bytes from the buffer */
 #define MWDD_DMACASCADE 0x0e /* put ISA DMA2 ch4 in cascade mode (no parm/data) */
 #define MWDD_SILENCE 0x0f   /* zero the whole PCM ring now (no parm/data) */
+#define MWDD_DAC     0x10   /* parm.count: 1=connect DAC input (FIRSTDAC), 0=empty it */
 
 #pragma pack(__push,1);
 typedef struct { USHORT ctrl; USHORT chipid; USHORT base; } MWDD_PROBEINFO;

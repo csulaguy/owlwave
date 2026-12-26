@@ -12,6 +12,7 @@
 #include "devreqp.h"
 #include "mwdd.h"
 #include "owlhw.h"
+#include "owlsym.h"
 #include "owlpcm.h"
 
 #define MIRROR 12288U          /* bytes mirrored past the half (CDDAC never wraps) */
@@ -70,6 +71,18 @@ void owl_pcm_silence( void )
 
 /* diag: how many times a write found the ring near-empty (underrun) since boot */
 USHORT owl_pcm_unders( void ) { return g_unders; }
+
+/* Connect (on!=0) or disconnect (on==0) CDDAC000's input list.  Setting FIRSTDAC to 0
+   empties the DAC's input so the task clocks silence to the codec no matter what is in
+   the ring or where the free-running DPTR has wandered - this is the clean stop the
+   Linux driver uses (mwplay.c: dwr MWBI0401.FIRSTDAC 0 at end of stream).  Unlinking the
+   whole CDDAC task instead orphaned the DAC (drone); leaving it linked but still fed from
+   the ring thrashed once the DPTR ran off.  Emptying just the input does neither.
+   FIRSTDAC = vgpc reconnects it for the next stream. */
+void owl_pcm_dac( USHORT on )
+{
+    hw_dwr( (USHORT)SYM_MWBI0401_FIRSTDAC, on ? g_vgpc : 0 );
+}
 
 /* output is going away (close): stop accepting PCM until the next boot */
 void owl_pcm_shutdown( void )

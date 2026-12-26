@@ -213,6 +213,7 @@ int owl_boot_dsp( void )
 void owl_dsp_stop( void )
 {
     owl_pcm_silence();                                   /* zero the ring -> silence */
+    owl_pcm_dac( 0 );                                    /* empty the DAC input list (FIRSTDAC=0) */
     owl_pcm_shutdown();                                  /* stop taking PCM (host side) */
 }
 
@@ -243,4 +244,5 @@ void owl_dsp_start( void )
         hw_dwr( (USHORT)( fmcd + 0x18 ), dds );
     }
     owl_pcm_setup( (USHORT)SYM_RES_RING, (USHORT)SYM_RES_RING_SIZE, (USHORT)SYM_RES_VGPC );
+    owl_pcm_dac( 1 );                                    /* reconnect the DAC input (FIRSTDAC=vgpc) */
 }

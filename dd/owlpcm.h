@@ -9,4 +9,5 @@ void   owl_pcm_silence( void );                                   /* zero the ri
 void   owl_pcm_shutdown( void );                                  /* mark output down */
 void   owl_pcm_volume( USHORT pct );        /* 0..100%, square-law -> MUTEVGPC Q15 */
 USHORT owl_pcm_unders( void );              /* diag: near-empty (underrun) count */
+void   owl_pcm_dac( USHORT on );            /* FIRSTDAC: 1=connect DAC input, 0=empty it */
 #endif
