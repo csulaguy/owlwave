@@ -132,6 +132,7 @@ static void StratIOCtl( REQP_IOCTL FAR *rp )
         dma_read( dx->off, (UCHAR __far *)rp->data, dx->len );
         break; }
     case MWDD_DMACASCADE: dma_cascade(); break;
+    case MWDD_SILENCE: owl_pcm_silence(); break;
     case MWDD_RESET:
         /* a user program (owlsyn/owlmidi) is taking the DSP to load its own
            image: mask ch7 FIRST (a reset with the DSP still able to bus-master

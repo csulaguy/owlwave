@@ -30,6 +30,7 @@
 #define MWDD_RESET    0x04
 #define MWDD_STATUS   0x09
 #define MWDD_VOLUME   0x0a
+#define MWDD_SILENCE  0x0f
 /* Mwave I/O base.  OWLMW$ overwrites its internal mw_base with x.base on every
    non-DMA ioctl, so a 0 here would make it drive port 0x0000 and the reset/
    volume would miss the hardware entirely (DSP never halts -> stuck tone).
@@ -258,6 +259,23 @@ static void dev_volume( OWLINST *in, ULONG pct )
     in->volume = pct;
 }
 
+/* Zero the WHOLE DSP ring via the driver.  owl_pcm_write only ever fills the gap
+   ahead of the free-running CDDAC read pointer (paced, capped at MAXFILL), so feeding
+   zeros through it cannot guarantee the entire ring is silent - whatever the DAC loops
+   onto after our feed stops may still be stale samples (the tail thrash).  The driver's
+   owl_pcm_silence() writes zeros across the entire ring + mirror in one shot, which is
+   exactly what clears it (the same reset OwlAmp's open does).  Pass a real parm block so
+   the driver's mw_base read is on valid memory. */
+static void dev_silence( OWLINST *in )
+{
+    MWDD_XFER x;
+    ULONG plen = sizeof x, dlen = 0;
+    if( !in->opened ) return;
+    x.base = MWDD_IOBASE; x.addr = 0; x.count = 0;
+    DosDevIOCtl( in->hdev, MWDD_CAT, MWDD_SILENCE, &x, sizeof x, &plen,
+                 0L, 0L, &dlen );
+}
+
 /* diag: read OWLMW$'s near-empty (underrun) counter so we can see if the DSP ring is
    starving at the tail of a stream (the source of the residual tail thrash). */
 typedef struct { USHORT ctrl, bootrc, up, words, base, boots, unders; } MWDD_STAT;
@@ -446,16 +464,6 @@ static void sink_pcm( OWLINST *in, UCHAR *buf, ULONG n )
     else                      drain_dsp( in, buf, n );
 }
 
-/* Push a ring's worth of silence so the free-running CDDAC reads zeros (not stale
-   looped samples) once real data ends. */
-static void flush_silence( OWLINST *in )
-{
-    UCHAR z[2048];
-    int k;
-    owl_memset( z, 0, sizeof z );
-    for( k = 0; k < 16; k++ ) drain_dsp( in, z, sizeof z );   /* ~32 KB */
-}
-
 /* At end-of-stream, append a silent tail straight into the FIFO (behind the real
    data) so the drain thread plays real -> silence with NO gap, whatever the tick
    timing. This is what actually kills the tail thrash: the MCD reports the last
@@ -493,7 +501,7 @@ static void APIENTRY owl_drain_thread( ULONG arg )
             ULONG used = fifo_used( in );
             ULONG toEnd, c, got = 0;
             if( !used ) {
-                if( in->eos ) { flush_silence( in ); in->eos = 0; }
+                if( in->eos ) { dev_silence( in ); in->eos = 0; }
                 break;                         /* FIFO empty */
             }
             toEnd = in->fifoSize - in->fTail;
